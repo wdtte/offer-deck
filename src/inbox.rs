@@ -13,14 +13,12 @@ pub fn version(app: &App) -> ResultV {
 }
 
 pub(super) const BASE:&str="WITH base AS NOT MATERIALIZED (
- SELECT i.*, CASE WHEN ba.resume_seen IS NOT NULL AND status NOT IN ('sending','review','sent') THEN 'sent'
- WHEN contacted=1 AND status IN ('new','draft') THEN 'contacted'
- WHEN status IN ('new','draft') THEN coalesce((SELECT nullif(status,'new') FROM job_state WHERE job_id=i.id),status) ELSE status END AS state,
+ SELECT i.*, i.status AS state,
  coalesce(nullif(trim(location),''),'待补全') city,
  coalesce(nullif(trim(experience),''),'待补全') exp,
  coalesce(trim(description),'')<>'' has_jd,
  EXISTS(SELECT 1 FROM detail_requests WHERE job_id=i.id AND result='unavailable') unavailable
- FROM inbox i LEFT JOIN job_extra e ON e.job_id=i.id LEFT JOIN browser_activity ba ON ba.job_id=i.id
+ FROM inbox i
 )";
 const FILTER:&str=", scoped AS NOT MATERIALIZED (
  SELECT *,CASE WHEN unavailable THEN '不可访问'
@@ -147,7 +145,7 @@ pub fn query(db: &Connection, op: &str, p: &V) -> ResultV {
     let jobs=records(tx.prepare(&format!("{prefix} SELECT json_object('id',id,'title',title,'company',company,'url',url,
       'location',location,'experience',experience,'salary',salary,'status',state,'date',collected_at,'unavailable',unavailable,
       'logo',(SELECT id FROM company_logos WHERE company=hits.company),
-      'authorized',(SELECT authorized_until>unixepoch() FROM dispatch WHERE dispatch.task=hits.task))
+      'authorized',status='queued' AND authorized_until>unixepoch())
       FROM hits ORDER BY id DESC LIMIT ?6 OFFSET ?7"))?,
       params![args[0],args[1],args[2],args[3],args[4],size,(page-1)*size])?;
     Ok(

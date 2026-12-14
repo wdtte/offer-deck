@@ -203,7 +203,7 @@ pub fn generate(db: &Connection, p: V, analysis: bool) -> ResultV {
         .filter(|v| !v.trim().is_empty())
         .ok_or("模型返回格式异常")?;
     if analysis {
-        db.execute("INSERT INTO job_extra(job_id,analysis) VALUES(?,?) ON CONFLICT(job_id) DO UPDATE SET analysis=excluded.analysis",params![id,answer])?;
+        db.execute("UPDATE jobs SET analysis=?2 WHERE id=?1",params![id,answer])?;
     }
     Ok(json!(answer))
 }
@@ -251,7 +251,7 @@ fn local_llm() {
     }
     mock.join().unwrap();
     assert_eq!(
-        db.query_row("SELECT analysis FROM job_extra", [], |r| r
+        db.query_row("SELECT analysis FROM jobs", [], |r| r
             .get::<_, String>(0))
             .unwrap(),
         "生成结果"

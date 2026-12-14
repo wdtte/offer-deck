@@ -58,6 +58,7 @@ type Snapshot = {
   browser: string;
   version?: string;
   connected: boolean;
+  pairing?: boolean;
   logs: Entry[];
 };
 
@@ -156,7 +157,7 @@ function WorkLog({ entries }: { entries: Entry[] }) {
               <FileText />
             </EmptyMedia>
             <EmptyTitle>{entries.length ? "没有匹配的日志" : "暂无工作日志"}</EmptyTitle>
-            {native && <EmptyDescription>当前版本的补采日志保存在浏览器扩展中。</EmptyDescription>}
+            {native && <EmptyDescription>连接扩展后，工作记录将显示在这里。</EmptyDescription>}
           </EmptyHeader>
         </Empty>
       )}
@@ -172,36 +173,40 @@ export function Connector({ active }: { active: boolean }) {
   const connected = snapshot?.connected;
   const browser = snapshot?.browser;
   const StatusIcon = connected ? Plug : snapshot ? Unplug : CircleHelp;
-  async function run(action: "refresh" | "install" | "copy") {
+  async function run(action: "refresh" | "install" | "copy", quiet = false) {
     if (pending.current) return;
     pending.current = true;
-    setBusy(action);
-    setError("");
+    if (!quiet) setBusy(action);
+    if (!quiet) setError("");
     try {
-      if (native) {
-        if (action !== "copy") return;
+      if (action === "copy") {
         const { key } = await call("info");
         if (!key) throw Error();
         await call("copy", { text: key });
         toast.success("配对码已复制");
         return;
       }
-      const next: Snapshot = await call("connector_preview", { action });
+      const next: Snapshot = await call(native ? "connector" : "connector_preview", { action });
       setSnapshot(next);
-      if (action === "install") {
+      if (next.connected) setError("");
+      if (action === "install" && !native) {
         if (!next.connected) throw Error();
         toast.success("模拟配对完成");
       }
-    } catch {
-      setError(native ? "无法复制配对码，请检查桌面应用状态。" : "未能确认扩展连接，请重试。");
-      if (!native) setSnapshot(undefined);
+    } catch (e) {
+      setError(action === "copy" ? "无法复制配对码，请检查桌面应用状态。" : String(e));
+      if (action === "refresh") setSnapshot(undefined);
     } finally {
       pending.current = false;
       setBusy("");
     }
   }
   useEffect(() => {
-    if (active && !native) void run("refresh");
+    if (!active) return;
+    void run("refresh");
+    if (!native) return;
+    const timer = setInterval(() => void run("refresh", true), 3000);
+    return () => clearInterval(timer);
   }, [active]);
 
   return (
@@ -212,23 +217,21 @@ export function Connector({ active }: { active: boolean }) {
       <header data-tauri-drag-region className="flex items-center gap-3">
         <h1 className="text-xl font-semibold">Connector</h1>
         {!native && <Badge variant="outline">模拟预览</Badge>}
-        {!native && (
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <Button
-                className="ml-auto"
-                variant="ghost"
-                size="icon"
-                aria-label="刷新连接状态"
-                disabled={!!busy}
-                onClick={() => run("refresh")}
-              >
-                {busy === "refresh" ? <Spinner /> : <RefreshCw />}
-              </Button>
-            </TooltipTrigger>
-            <TooltipContent>刷新连接状态</TooltipContent>
-          </Tooltip>
-        )}
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <Button
+              className="ml-auto"
+              variant="ghost"
+              size="icon"
+              aria-label="刷新连接状态"
+              disabled={!!busy}
+              onClick={() => run("refresh")}
+            >
+              {busy === "refresh" ? <Spinner /> : <RefreshCw />}
+            </Button>
+          </TooltipTrigger>
+          <TooltipContent>刷新连接状态</TooltipContent>
+        </Tooltip>
       </header>
       <FieldGroup className="gap-4">
         <div className="flex flex-wrap items-center gap-3">
@@ -241,29 +244,38 @@ export function Connector({ active }: { active: boolean }) {
             <FieldDescription aria-live="polite" className="flex items-center gap-1.5">
               <StatusIcon className="size-4" />
               {busy === "install"
-                ? "正在安装并配对…"
+                ? native
+                  ? "正在准备扩展…"
+                  : "正在安装并配对…"
                 : connected
                   ? "已连接"
-                  : snapshot
-                    ? "未连接"
-                    : "连接状态未知"}
+                  : snapshot?.pairing
+                    ? "等待 Chrome 加载扩展"
+                    : snapshot
+                      ? "未连接"
+                      : "连接状态未知"}
             </FieldDescription>
           </FieldContent>
-          {native ? (
-            <Button disabled={!!busy} onClick={() => run("copy")}>
+          {native && !connected && (
+            <Button variant="outline" disabled={!!busy} onClick={() => run("copy")}>
               <Copy data-icon="inline-start" />
               复制配对码
             </Button>
-          ) : !connected && snapshot ? (
+          )}
+          {!connected && snapshot ? (
             <Confirm
-              title={"在 " + browser + " 中安装 Applyst？"}
-              description="模拟浏览器确认。确认后将演示安装扩展与自动配对，不会更改本机浏览器或授权投递。"
+              title={"在 " + (native ? "Google Chrome" : browser) + " 中安装 Applyst？"}
+              description={
+                native
+                  ? "将打开 Chrome 扩展管理页和本机扩展文件夹。请在 Chrome 确认加载，随后自动配对。此操作不会授权投递。"
+                  : "模拟浏览器确认。确认后将演示安装扩展与自动配对，不会更改本机浏览器或授权投递。"
+              }
               action="确认安装"
               onConfirm={() => run("install")}
             >
               <Button disabled={!!busy}>
                 {busy === "install" ? <Spinner /> : <Link2 data-icon="inline-start" />}
-                安装并配对
+                {snapshot.pairing ? "重新准备" : "安装并配对"}
               </Button>
             </Confirm>
           ) : null}
@@ -284,14 +296,16 @@ export function Connector({ active }: { active: boolean }) {
             扩展版本
           </FieldTitle>
           <Badge className="ml-auto" variant="outline">
-            {snapshot?.version || (snapshot ? "未安装" : "未知")}
+            {snapshot?.version || (snapshot ? "未检测到" : "未知")}
           </Badge>
         </Field>
-        {native && (
+        {native && !connected && (
           <Alert>
             <CircleHelp />
             <AlertDescription>
-              当前桌面版仅支持 Chrome 手动加载和配对。连接状态以扩展弹窗为准。
+              {snapshot?.pairing
+                ? "在 chrome://extensions 开启开发者模式，点「加载已解压的扩展程序」，选择 Finder 中的 Applyst-extension 文件夹。已加载过该目录可点重新加载。请在 5 分钟内完成。"
+                : "支持 Google Chrome。首次安装需在浏览器中确认加载。已有扩展可在弹窗中粘贴配对码。"}
             </AlertDescription>
           </Alert>
         )}

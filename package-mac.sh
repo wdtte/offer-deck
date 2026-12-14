@@ -8,11 +8,17 @@ case "${1:-}" in
     app="target/universal/Applyst.app"
     : "${MACOSX_DEPLOYMENT_TARGET:=13.0}"
     ;;
+  --release)
+    cargo build --release --locked --features tauri/custom-protocol
+    app="Applyst.app"
+    profile=release
+    ;;
   "")
     cargo build --locked
     app="Applyst.app"
+    profile=debug
     ;;
-  *) echo "Usage: sh package-mac.sh [--universal]" >&2; exit 2 ;;
+  *) echo "Usage: sh package-mac.sh [--release|--universal]" >&2; exit 2 ;;
 esac
 dir="$app/Contents"
 binary="$dir/MacOS/Applyst"
@@ -26,7 +32,9 @@ if [ "${1:-}" = --universal ]; then
     *) echo "Expected both Apple Silicon and Intel slices" >&2; exit 1 ;;
   esac
 else
-  cp target/debug/applyst "$binary"
+  # Never truncate the executable mapped by a running instance.
+  cp "target/$profile/applyst" "$binary.new.$$"
+  mv -f "$binary.new.$$" "$binary"
 fi
 cp icons/icon.icns "$dir/Resources/icon.icns"
 cat > "$dir/Info.plist" <<PLIST

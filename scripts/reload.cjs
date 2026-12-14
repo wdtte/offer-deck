@@ -8,11 +8,12 @@ process.chdir(join(__dirname, ".."));
 const dir = join(require("node:os").homedir(), "Library/Application Support/local.jobdesk.app");
 
 function checkIdle() {
-  const file = join(dir, "data.db");
+  const current = fs.existsSync(join(dir, "applyst.db"));
+  const file = join(dir, current ? "applyst.db" : "data.db");
   if (!fs.existsSync(file)) return;
   const db = new (require("node:sqlite").DatabaseSync)(file, {readOnly:true});
   try {
-    const active = db.prepare(`SELECT 1 FROM deliveries d LEFT JOIN dispatch s ON s.task=d.id
+    const active = db.prepare(current ? `SELECT 1 FROM delivery_queue WHERE state='sending' OR (state='queued' AND authorized_until>unixepoch()) LIMIT 1` : `SELECT 1 FROM deliveries d LEFT JOIN dispatch s ON s.task=d.id
       WHERE d.state='sending' OR (d.state='queued' AND s.authorized_until>unixepoch()) LIMIT 1`).get();
     if (active) throw Error("投递已授权或正在执行，已停止重载");
   } finally { db.close(); }
@@ -43,9 +44,21 @@ async function app() {
   throw Error("应用启动超时，请检查 17639 端口");
 }
 
-function extension() {
+function extension(connector = false) {
   checkIdle();
-  const file = "extension/dev-reload.json";
+  const root = connector ? join(dir, "Applyst-extension") : "extension";
+  if (connector) {
+    if (!fs.existsSync(join(root, "manifest.json"))) {
+      throw Error("请先在 Connector 安装扩展，或用 make reload-extension 重载仓库目录");
+    }
+    // Only update the bundled files. Leave pairing data and browser storage alone.
+    const manifest = JSON.parse(fs.readFileSync("extension/manifest.json", "utf8"));
+    const files = ["worker.js", "hook.js", "collect.js", "popup.js", "popup.html",
+      ...Object.values(manifest.icons), "manifest.json"];
+    fs.mkdirSync(join(root, "icons"), {recursive:true});
+    for (const name of files) fs.copyFileSync(join("extension", name), join(root, name));
+  }
+  const file = join(root, "dev-reload.json");
   const id = randomUUID();
   const server = http.createServer((req,res) => {
     if (req.method !== "POST" || req.url !== "/" + id) return res.writeHead(404).end();
@@ -55,7 +68,7 @@ function extension() {
     server.close();
   });
   const timer = setTimeout(() => {
-    console.error("未收到扩展回执。请在 chrome://extensions 重新加载本仓库的 Applyst 扩展。");
+    console.error("未收到扩展回执。请在 chrome://extensions 重新加载 Applyst 扩展。");
     process.exitCode = 1;
     server.close();
   }, 80000);
@@ -69,3 +82,4 @@ function extension() {
 }
 if (process.argv[2] === "app") app().catch(e=>{ console.error(e.message); process.exitCode=1; });
 else if (process.argv[2] === "extension") extension();
+else if (process.argv[2] === "connector") extension(true);

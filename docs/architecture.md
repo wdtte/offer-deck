@@ -16,11 +16,19 @@
 4. /detail 仅分配手动补采。扩展复用另一专窗逐条导航，核对窗口、标签页和岗位 ID，最多等待 12 秒。正常结束仅关闭仍匹配的自建标签页。遇到登录、验证、访问限制或身份异常时停止并保留现场。webRequest 仅读取响应状态。
 
 
+## Connector 与本地迁移
+
+桌面 call("connector", {action}) 接收 refresh 或 install，返回 browser、version、connected、pairing、logs。browser 由 macOS 查询 HTTPS 默认处理程序。当前仅支持 Chrome 安装。install 释放内嵌扩展至应用私有目录，打开 Chrome 和 Finder，用户确认加载后才能连接。每次准备生成新的随机票据，旧票据立即失效。扩展启动时从本地 pair.json 读取票据，以 X-Token 调用 POST /pair。票据限用一次，5 分钟过期，重启作废。失败返回 403，不修改已有配对。成功返回 token，随后通过 /ping 校验再写入扩展存储。手动配对及旧版 /ping 仍可用。
+
+扩展请求可附加 X-Applyst-Version。最近 90 秒内有经过认证的扩展请求才显示已连接，旧扩展可通过 /detail_wait、/jobs、/claim_v2 报活，CLI 的无版本 /ping 不计入。extension_log 只保留最近 100 条工作记录，包含毫秒时间、状态、任务类型和固定说明或数量，不写入原始请求、票据、配对码和文案。
+
+取得单实例端口后，[storage.rs](../src/storage.rs) 在同一目录的临时库创建 v2 表，通过只读 ATTACH 导入 data.db。保留岗位 ID、平台键、采集时间、JD、标签、会话、候选、计划、历史投递和配置。旧 job_extra、browser_activity、ignored、local 草稿合并到 jobs，deliveries 和 dispatch 合并到 delivery_queue。索引从岗位内容重新分词。逐列比较原岗位，检查外键、数据库完整性和 FTS 索引后关闭并发布 applyst.db。失败不覆盖原库。后续启动只打开版本 2 的新库，不重复导入，也不回写旧库。不要交替使用旧版，旧版看不到新投递。
+
 ## 两端契约
 
 /jobs 的岗位可带 tags 字符串数组，来自岗位技能字段与页面技能标签。按岗位 ID 合并到 job_tags，忽略空值和 ASCII 大小写重复，缺省或空数组保留旧值。旧桌面忽略该字段。list 返回 tags 数组，供本地搜索和详情展示。标签缺失不触发补采。
 
-聊天页通过 /jobs 发送仅含 key、boss 和 activity（contact 或 resume）的记录。桌面只匹配已有岗位和招聘者，旧版跳过无标题且无 contacted 的记录。仅本人结构化简历卡片带已发送或已读标记时记录手动投递。browser_activity 保存首次观察时间（UTC），不保存聊天正文，不创建投递或授权。列表返回 browserSeen、resumeSeen 和 appSent。执行中和待核实优先，普通沟通只撤销 queued。
+聊天页通过 /jobs 发送仅含 key、boss 和 activity（contact 或 resume）的记录。桌面只匹配已有岗位和招聘者，旧版跳过无标题且无 contacted 的记录。仅本人结构化简历卡片带已发送或已读标记时记录手动投递。jobs.first_seen 和 jobs.resume_seen 保存首次观察时间（UTC），不保存聊天正文，不创建投递或授权。列表返回 browserSeen、resumeSeen 和 appSent。执行中和待核实优先，普通沟通只撤销 queued。
 
 日常浏览时扩展每 2 秒检查可见页的沟通按钮，同时接收接口线索。独立于发现，首次明确或变为已沟通时通过 /jobs 上报仅含 key 和 contacted 的记录。按平台与岗位 ID 更新已有岗位，缺失岗位忽略，旧版桌面跳过无标题记录。沿用离线重试和原回执。已沟通不可降级，同一事务撤销尚未执行的 queued 任务。App 每 4 秒用 inbox_version 在固定连接检查 SQLite data_version，数据变化或当前页存在有效授权时刷新。
 
@@ -28,7 +36,7 @@
 
 扩展内部 renderedDetail 消息携带目标 URL，页面返回渲染后的岗位、空值或 blocked。沿用 /jobs、/detail_done 和最近 100 条脱敏 detailLog。
 
-扩展通过 /detail_wait 长轮询等待手动补采，最长 18 秒。请求串行、起始间隔至少 5 秒，拒绝或跳转后暂停 60 秒。投递轮询独立。
+扩展通过 /detail_wait 长轮询等待手动补采，最长 18 秒。请求串行、起始间隔至少 5 秒，拒绝或跳转后暂停 60 秒。投递轮询独立。授权后也会唤醒等待中的扩展检查队列，能否领取仍由 /claim_v2 裁决。遇阻的新版扩展在 /discovery 停止请求中附带 blocked=true，供桌面记录固定提醒，旧版忽略此字段。
 
 公司名可留空，扩展不等待公司名，Logo 也不参与补齐判定。桌面保留旧扩展使用的 companyHint 响应兼容性。
 
@@ -46,9 +54,15 @@
 | /detail | 空对象，返回待补链接或空值 | 取得链接不代表已补齐 |
 | /result | id、state、detail | 回写失败时页面操作可能已发生 |
 
+## 投递计划页面
+
+桌面 plan_rows 汇总各会话候选、未移除的计划和全局非取消投递。每个任务只展示一次。日期仅用于排序和排期。plan_save 和 plan_enqueue 接收 session、岗位 id、计划项 item（新建为空）、date、body 及 expected（原 title、company、body、draft 和 date）。在同一事务中核对会话归属、岗位、计划、草稿和状态，冲突或缺少入队资料时整体回滚。单独手动排期使用单项计划，修改 Agent 排期继续校验日期窗口和每日、每周上限。文案生成复用 ai，只有保存或入队才写入计划项 greeting。
+
+plan_enqueue 只冻结文字任务，不授予发送权限。核对复用岗位抽屉和 authorize，Agent 和扩展均无授权入口。删除会话时撤销该会话计划关联的未执行任务，保留已领取和历史任务。待核实需手工处理，sent 将对应岗位的待完成计划标为 done，skipped 标为 removed。
+
 ## 投递与恢复
 
-[schema.sql](../schema.sql) 中 drafts 可编辑，deliveries 冻结正文与招聘者，dispatch 保存标题、公司、图片和授权期限。加入待投递生成 queued。用户逐条正式确认后开放 90 秒领取窗口，重启撤销未领取授权。该期限只约束领取，不能用超时推断消息未发。
+[schema.sql](../schema.sql) 中 jobs.body 保存可编辑草稿，delivery_queue 冻结正文、招聘者、标题、公司、图片并保存授权期限。加入待投递生成 queued。用户逐条正式确认后开放 90 秒领取窗口，重启撤销未领取授权。该期限只约束领取，不能用超时推断消息未发。
 
 | 当前状态 | 允许的下一状态 | 处理方式 |
 | --- | --- | --- |
@@ -72,7 +86,7 @@ jobs、job_tags、job_state.tags、job_enrichment.tech_tags 的触发器标记 j
 
 ### 写入与兼容
 
-job_state 记录手动跟进状态、原因、备注和自定义标签。手动已投与平台发送证据分开，不能再加入待投递。忽略沿用 ignored。job_enrichment 在首次升级及薪资变化时解析月薪 K、薪数，JD 变化清除旧提取字段。apply_plans 和 apply_plan_items 只记录会话排期，不写 deliveries 或 dispatch。新增表和触发器由 schema.sql 幂等创建。旧版不识别新的手动跟进状态，降级后需另行核实已投岗位。
+job_state 记录手动跟进状态、原因、备注和自定义标签。手动已投与平台发送证据分开，不能再加入待投递。忽略写入 jobs.ignored。job_enrichment 在首次升级及薪资变化时解析月薪 K、薪数，JD 变化清除旧提取字段。Agent 创建的 apply_plans 和 apply_plan_items 只记录会话排期，不写 delivery_queue。新增表和触发器由 schema.sql 幂等创建。旧版不识别新的手动跟进状态，降级后需另行核实已投岗位。
 
 写入由前端生成 request。首次调用在事务中演算并回滚，返回影响行和前后快照，快照仅供本地比对。需要确认时由应用弹窗展示，取消不提交。正式调用携带 commit、expected 和撤销目标 operation，事务内重新计算并比较，冲突回滚。operation_log 保存操作、原因、前后快照及回执，按会话和请求去重。undo_last_operation 仅在现状仍匹配时恢复，不能撤销外部动作。删除会话级联清理结果集、候选、计划与撤销日志，保留岗位的全局状态。保留旧版 session_ignore 和 assistant_receipts 兼容入口。以上操作不暴露给扩展。
 
@@ -96,7 +110,7 @@ agent_stream 可带本地 trace 元数据。Rust 保存实际请求 JSON 和合�
 
 assistant_jobs 按会话、类别和岗位保存候选、候选文案和最近搜索结果。session_jobs 返回 pool、results 和 drafts，session_set_jobs 按 session 和 kind 原子替换 ids，session_draft 按 session 和 id 保存正文，删除会话级联清理。legacy_pool 将旧 localStorage 候选迁入历史候选，成功后移除旧键。切换失败保留原视图并提示。
 
-用户点击加入待投递才逐条 save 和 confirm，失败项保留，成功项无附件、无授权。工具不提供 authorize。扩展协议不变。
+聊天中的用户点击加入待投递才逐条 save 和 confirm，失败项保留，成功项无附件、无授权。工具不提供 authorize。扩展协议不变。
 
 ## 首页分页
 
@@ -104,7 +118,7 @@ inbox_page 接收 folder、filters、q、page、size，按 ID 倒序用 LIMIT �
 
 ## 数据边界
 
-首页全部岗位排除 ignored，按筛选后的岗位 ID 跨页勾选，切换筛选条件清空选择。桌面 Tauri ignore_many 接收 ids 整数数组，单条 SQL 写入已有 ignored 表并返回实际新增数。仅处理 new 和 draft，跳过已沟通、已发送简历及状态已变化的岗位。失败时保留选择。沿用 restore 恢复，草稿保留。扩展协议和数据库结构不变。
+首页全部岗位排除 ignored，按筛选后的岗位 ID 跨页勾选，切换筛选条件清空选择。桌面 Tauri ignore_many 接收 ids 整数数组，单条 SQL 更新 jobs.ignored 并返回实际新增数。仅处理 new 和 draft，跳过已沟通、已发送简历及状态已变化的岗位。失败时保留选择。沿用 restore 恢复，草稿保留。扩展协议和数据库结构不变。
 
 公司卡片可通过 /jobs 单独上报仅含 company 和 logo 的记录。新版本只更新公司缓存，不新增岗位，旧版本跳过无 key 的记录。
 

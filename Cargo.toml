@@ -4,6 +4,10 @@ version="0.1.0"
 edition="2021"
 [dependencies]
 tauri="2"
+dirs="7"
+objc2="0.6"
+objc2-app-kit={version="0.3",default-features=false,features=["NSWorkspace","NSAlert","NSApplication"]}
+objc2-foundation={version="0.3",default-features=false,features=["NSString","NSURL"]}
 rusqlite={version="0.32",features=["bundled","hooks","limits"]}
 serde_json="1"
 uuid={version="1",features=["v4"]}

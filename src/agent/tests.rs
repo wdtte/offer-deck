@@ -167,6 +167,9 @@ fn readonly() {
     for sql in [
         "SELECT * FROM model_keys",
         "SELECT recruiter_key FROM jobs",
+        "SELECT body FROM jobs",
+        "SELECT analysis FROM jobs",
+        "SELECT * FROM delivery_queue",
         "SELECT * FROM preferences",
         "SELECT * FROM sqlite_master",
         "SELECT randomblob(1000000)",
@@ -184,31 +187,27 @@ fn readonly() {
 #[test]
 fn upgrade_copy() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("upgrade.db");
+    let path = dir.path().join("data.db");
     if let Some(source) = std::env::var_os("OFFER_DECK_TEST_BACKUP") {
         std::fs::copy(source, &path).unwrap();
     } else {
-        let old = include_str!("../../schema.sql")
-            .split("-- Manual follow-up")
-            .next()
-            .unwrap();
         let db = Connection::open(&path).unwrap();
-        db.execute_batch(old).unwrap();
-        db.execute_batch("INSERT INTO jobs(job_key,url,title,company,salary) VALUES('old','test','demo','','20-30K·13薪'); INSERT INTO ignored VALUES(1)").unwrap();
+        db.execute_batch("CREATE TABLE jobs(id INTEGER PRIMARY KEY,platform,job_key,url,title,company,salary,location,description,recruiter_key,collected_at,last_seen_at);
+          INSERT INTO jobs VALUES(41,'boss','old','test','demo','','20-30K·13薪',NULL,NULL,'hr','a','b');
+          CREATE TABLE ignored(job_id INTEGER PRIMARY KEY);
+          INSERT INTO ignored VALUES(41);").unwrap();
     }
-    let db = Connection::open(path).unwrap();
-    let count = || {
-        db.query_row("SELECT count(*) FROM jobs", [], |r| r.get::<_, usize>(0))
-            .unwrap()
-    };
-    let n = count();
+    let old = Connection::open(&path).unwrap();
+    let n = old.query_row("SELECT count(*) FROM jobs", [], |r| r.get::<_, usize>(0)).unwrap();
     for _ in 0..2 {
-        db.execute_batch(include_str!("../../schema.sql")).unwrap();
-        let tx = db.unchecked_transaction().unwrap();
-        salary(&tx, None).unwrap();
-        fts::upgrade(&tx).unwrap();
-        trace::upgrade(&tx).unwrap();
-        tx.commit().unwrap();
+        let new = crate::storage::initialize(dir.path()).unwrap();
+        assert_ne!(new,path);
+        let db = Connection::open(new).unwrap();
+        let count = || db.query_row("SELECT count(*) FROM jobs", [], |r| r.get::<_,usize>(0)).unwrap();
+        if std::env::var_os("OFFER_DECK_TEST_BACKUP").is_none() {
+            assert_eq!(db.query_row("SELECT status FROM inbox WHERE id=41",[],|r|r.get::<_,String>(0)).unwrap(),"ignored");
+        }
+        assert_eq!(old.query_row("PRAGMA user_version",[],|r|r.get::<_,i64>(0)).unwrap(),0);
         let missing:usize=db.query_row("SELECT count(*) FROM assistant_sessions s,json_each(s.history,'$.traces') t WHERE json_array_length(t.value)>(SELECT count(*) FROM agent_trace a WHERE a.session=s.id AND a.turn=CAST(t.key AS INTEGER) AND a.kind='tool')",[],|r|r.get(0)).unwrap();
         assert_eq!(missing, 0);
         assert_eq!(

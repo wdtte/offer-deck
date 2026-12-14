@@ -1,4 +1,4 @@
--- v1. Enable foreign_keys and busy_timeout on every connection.
+-- v2. Enable foreign_keys and busy_timeout on every connection.
 PRAGMA journal_mode = WAL;
 PRAGMA foreign_keys = ON;
 PRAGMA busy_timeout = 5000;
@@ -17,12 +17,6 @@ CREATE TABLE IF NOT EXISTS job_tags(
  job_id INTEGER NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
  tag TEXT NOT NULL COLLATE NOCASE,
  PRIMARY KEY(job_id,tag)
-);
-
-CREATE TABLE IF NOT EXISTS browser_activity(
- job_id INTEGER PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
- first_seen TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
- resume_seen TEXT
 );
 
 CREATE TABLE IF NOT EXISTS detail_requests(
@@ -58,23 +52,26 @@ CREATE TABLE IF NOT EXISTS jobs (
   recruiter_key TEXT,
   collected_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
   last_seen_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  body TEXT NOT NULL DEFAULT '',
+  draft_updated_at TEXT,
+  ignored INTEGER NOT NULL DEFAULT 0 CHECK(ignored IN (0,1)),
+  contacted INTEGER,
+  first_seen TEXT,
+  resume_seen TEXT,
+  analysis TEXT,
+  checked INTEGER NOT NULL DEFAULT 0,
   UNIQUE(platform, job_key)
 );
 
--- One editable greeting per account and job.
-CREATE TABLE IF NOT EXISTS drafts (
-  account_key TEXT NOT NULL,
-  job_id INTEGER NOT NULL REFERENCES jobs(id),
-  body TEXT NOT NULL DEFAULT '',
-  updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-  PRIMARY KEY(account_key, job_id)
-);
-
--- Only explicit confirmation creates a delivery. Never send from drafts.
-CREATE TABLE IF NOT EXISTS deliveries (
+-- Freeze the complete job and message snapshot together.
+CREATE TABLE IF NOT EXISTS delivery_queue (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
-  account_key TEXT NOT NULL,
+  account_key TEXT NOT NULL DEFAULT 'local',
   job_id INTEGER NOT NULL REFERENCES jobs(id),
+  item_id INTEGER REFERENCES apply_plan_items(id) ON DELETE SET NULL,
+  company TEXT NOT NULL, title TEXT NOT NULL,
+  image TEXT NOT NULL DEFAULT '', filename TEXT NOT NULL DEFAULT '',
+  authorized_until INTEGER NOT NULL DEFAULT 0,
   recruiter_key TEXT NOT NULL CHECK(length(trim(recruiter_key)) > 0),
   confirmed_body TEXT NOT NULL CHECK(length(trim(confirmed_body)) > 0),
   confirmed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -86,16 +83,16 @@ CREATE TABLE IF NOT EXISTS deliveries (
 );
 
 CREATE UNIQUE INDEX IF NOT EXISTS one_delivery_per_job
-ON deliveries(account_key, job_id) WHERE state <> 'cancelled';
+ON delivery_queue(account_key, job_id) WHERE state <> 'cancelled';
 
 CREATE TRIGGER IF NOT EXISTS freeze_delivery
-BEFORE UPDATE OF account_key, job_id, recruiter_key, confirmed_body, confirmed_at ON deliveries
+BEFORE UPDATE OF account_key, job_id, recruiter_key, confirmed_body, confirmed_at, company, title, image, filename ON delivery_queue
 BEGIN
   SELECT RAISE(ABORT, 'Cancel and confirm a new delivery to change the message or recipient');
 END;
 
 CREATE TRIGGER IF NOT EXISTS delivery_transition
-BEFORE UPDATE OF state ON deliveries
+BEFORE UPDATE OF state ON delivery_queue
 WHEN NOT (
   (OLD.state = 'queued' AND NEW.state IN ('sending','cancelled')) OR
   (OLD.state = 'sending' AND NEW.state IN ('sent','review','skipped')) OR
@@ -105,32 +102,40 @@ BEGIN
   SELECT RAISE(ABORT, 'Invalid delivery state transition');
 END;
 
-CREATE TABLE IF NOT EXISTS ignored(job_id INTEGER PRIMARY KEY REFERENCES jobs(id));
 CREATE VIEW IF NOT EXISTS inbox AS
-SELECT j.*,coalesce(d.body,'') body,t.confirmed_body,t.result_detail,t.id task,
-coalesce(t.state,case when i.job_id is not null then 'ignored' when length(trim(d.body))>0 then 'draft' else 'new' end) status
-FROM jobs j LEFT JOIN drafts d ON j.id=d.job_id AND d.account_key='local'
-LEFT JOIN deliveries t ON j.id=t.job_id AND t.account_key='local' AND t.state!='cancelled'
-LEFT JOIN ignored i ON i.job_id=j.id;
+SELECT j.*,t.confirmed_body,t.result_detail,t.id task,t.filename,t.authorized_until,t.finished_at,
+ CASE WHEN t.state IN ('sending','review','sent') THEN t.state
+      WHEN j.resume_seen IS NOT NULL THEN 'sent'
+      WHEN t.state IS NOT NULL THEN t.state
+      WHEN j.ignored THEN 'ignored'
+      WHEN j.contacted THEN 'contacted'
+      WHEN s.status!='new' THEN s.status
+      WHEN length(trim(j.body))>0 THEN 'draft' ELSE 'new' END status
+FROM jobs j LEFT JOIN job_state s ON s.job_id=j.id
+LEFT JOIN delivery_queue t ON j.id=t.job_id AND t.account_key='local' AND t.state!='cancelled';
 
-CREATE TABLE IF NOT EXISTS job_extra(
- job_id INTEGER PRIMARY KEY REFERENCES jobs(id),
- contacted INTEGER,
- analysis TEXT,
- checked INTEGER DEFAULT 0
+-- Both authorization and claim recheck the recipient against current collection data.
+CREATE VIEW IF NOT EXISTS eligible_queue AS
+ SELECT q.id,q.authorized_until FROM delivery_queue q JOIN jobs j ON j.id=q.job_id
+ WHERE q.account_key='local' AND q.state='queued' AND j.recruiter_key=q.recruiter_key
+ AND j.title=q.title AND j.company=q.company AND j.platform='boss'
+ AND j.contacted IS NOT 1 AND j.resume_seen IS NULL AND NOT j.ignored
+ AND NOT EXISTS(SELECT 1 FROM job_state WHERE job_id=j.id AND status!='new')
+ AND NOT EXISTS(SELECT 1 FROM delivery_queue WHERE state IN ('sending','review'));
+
+CREATE TABLE IF NOT EXISTS extension_log(
+ id INTEGER PRIMARY KEY, time INTEGER NOT NULL DEFAULT (CAST(unixepoch('subsec')*1000 AS INTEGER)),
+ level TEXT NOT NULL CHECK(level IN ('info','success','warning','error')),
+ task TEXT NOT NULL, detail TEXT NOT NULL
 );
+CREATE TRIGGER IF NOT EXISTS trim_extension_log AFTER INSERT ON extension_log BEGIN
+ DELETE FROM extension_log WHERE id<=NEW.id-100;
+END;
 CREATE TABLE IF NOT EXISTS preferences(
  id INTEGER PRIMARY KEY CHECK(id=1), base TEXT NOT NULL, model TEXT NOT NULL,
  resume TEXT NOT NULL DEFAULT '', image TEXT NOT NULL DEFAULT '', filename TEXT NOT NULL DEFAULT ''
 );
 INSERT OR IGNORE INTO preferences(id,base,model) VALUES(1,'https://api.openai.com/v1','gpt-4.1-mini');
-CREATE TABLE IF NOT EXISTS dispatch(
- task INTEGER PRIMARY KEY REFERENCES deliveries(id),
- company TEXT NOT NULL,title TEXT NOT NULL,
- image TEXT NOT NULL, filename TEXT NOT NULL,
- authorized_until INTEGER NOT NULL DEFAULT 0
-);
-
 CREATE TABLE IF NOT EXISTS assistant_receipts(
  session TEXT NOT NULL REFERENCES assistant_sessions(id) ON DELETE CASCADE,
  request TEXT NOT NULL,
@@ -138,7 +143,7 @@ CREATE TABLE IF NOT EXISTS assistant_receipts(
  PRIMARY KEY(session,request)
 );
 
--- Manual follow-up only. The inbox, ignored list and session pool retain their ownership.
+-- Manual follow-up only.
 CREATE TABLE IF NOT EXISTS job_state(
  job_id INTEGER PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
  status TEXT NOT NULL DEFAULT 'new' CHECK(status IN ('new','applied','replied','rejected')),
@@ -177,9 +182,18 @@ CREATE TABLE IF NOT EXISTS apply_plan_items(
  job_id INTEGER NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
  scheduled_date TEXT NOT NULL, priority INTEGER NOT NULL,
  status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','done','removed')),
+ greeting TEXT,
  UNIQUE(plan_id,job_id)
 );
 CREATE INDEX IF NOT EXISTS planned_job ON apply_plan_items(job_id,status);
+CREATE TRIGGER IF NOT EXISTS cancel_removed_plan BEFORE DELETE ON apply_plan_items BEGIN
+ UPDATE delivery_queue SET state='cancelled',authorized_until=0 WHERE item_id=OLD.id AND state='queued';
+END;
+CREATE TRIGGER IF NOT EXISTS finish_plan AFTER UPDATE OF state ON delivery_queue
+WHEN NEW.state IN ('sent','skipped') BEGIN
+ UPDATE apply_plan_items SET status=CASE NEW.state WHEN 'sent' THEN 'done' ELSE 'removed' END
+ WHERE job_id=NEW.job_id AND status='pending';
+END;
 CREATE TABLE IF NOT EXISTS operation_log(
  id INTEGER PRIMARY KEY,
  session TEXT NOT NULL REFERENCES assistant_sessions(id) ON DELETE CASCADE,

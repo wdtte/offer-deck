@@ -28,12 +28,13 @@ pub(super) fn query(db: &Connection, a: &V) -> ResultV {
     );
     db.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
         AuthAction::Select => Authorization::Allow,
+        // Keep the original public job columns explicit as jobs now also contains private drafts.
         AuthAction::Read {
-            table_name: "jobs" | "job_tags" | "job_enrichment",
-            column_name,
-        } if !matches!(column_name, "recruiter_key" | "job_key" | "description") => {
-            Authorization::Allow
-        }
+            table_name: "jobs",
+            column_name: "" | "id" | "platform" | "url" | "title" | "company" | "salary"
+                | "location" | "experience" | "collected_at" | "last_seen_at",
+        } => Authorization::Allow,
+        AuthAction::Read { table_name: "job_tags" | "job_enrichment", .. } => Authorization::Allow,
         AuthAction::Function { function_name }
             if matches!(
                 function_name,

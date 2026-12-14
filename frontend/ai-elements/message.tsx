@@ -27,8 +27,9 @@ const streamdownPlugins = { cjk };
 export const MessageResponse = memo(
   ({ className, ...props }: MessageResponseProps) => (
     <Streamdown
-      className={cn("size-full [&>*:first-child]:mt-0 [&>*:last-child]:mb-0", className)}
+      className={cn("size-full select-text [&>*:first-child]:mt-0 [&>*:last-child]:mb-0", className)}
       plugins={streamdownPlugins}
+      tableMaxHeight={0}
       skipHtml
       controls={false}
       components={{ img: ({ alt }) => <span>{alt}</span> }}

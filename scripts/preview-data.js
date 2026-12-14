@@ -56,6 +56,23 @@ const topics = [
   "整理本周候选岗位",
   "求职方向与薪资预期",
 ];
+if (new URLSearchParams(location.search).get("history") === "long") {
+  const prompts = [
+    "面试复盘",
+    "对比岗位要求和项目经历，整理需要补充的技能和面试案例",
+    "薪资范围分析",
+    "整理投递计划",
+    "筛选最近一周发布的岗位，优先考虑通勤方便的团队",
+    "准备技术面试",
+    "简历优化",
+  ];
+  while (topics.length < 300) {
+    const index = topics.length;
+    const [title, , city] = roles[index % roles.length];
+    const number = String(index + 1).padStart(3, "0");
+    topics.push(`${number} · ${city}${title} · ${prompts[index % prompts.length]}`);
+  }
+}
 const drafts = new Map();
 const sessions = new Map(
   topics.map((title, i) => [
@@ -157,14 +174,29 @@ recordActivity("info", "浏览器连接", "上次连接已断开", 180000);
 recordActivity("info", "浏览器检测", "默认浏览器为 Google Chrome");
 recordActivity("warning", "扩展检测", "未检测到 Applyst 扩展");
 
+const plan = new Map([[46, { item: 1, date: "2026-12-16" }]]);
 async function mock(op, p) {
   const row = jobs.find((j) => j.id === p.id);
   switch (op) {
+    case "plan_rows":
+      return jobs.filter(j => [47,46,42,41,40].includes(j.id) && j.status !== "ignored").map(j => ({
+        ...j, source: sessions.get("demo0")?.title, session: "demo0", item: null, date: null,
+        ...plan.get(j.id), draft: j.body, body: j.confirmed ?? j.body,
+        status: j.task ? j.status : plan.has(j.id) ? "planned" : "candidate",
+      }));
+    case "plan_save":
+    case "plan_enqueue":
+      plan.set(p.id, { item: p.item || p.id, date: p.date });
+      await mock("save", p);
+      if (op === "plan_enqueue") await mock("confirm", p);
+      return true;
+    case "ai":
+      return "您好，我关注到贵公司的" + row.title + "岗位，希望有机会与您聊聊团队的技术方向。";
     case "connector_preview":
       if (p.action === "install" && !connector.connected) {
         await new Promise((resolve) => setTimeout(resolve, 450));
-        connector.version = "0.2.0";
-        recordActivity("success", "扩展安装", "Applyst 0.2.0 已安装");
+        connector.version = "0.3.0";
+        recordActivity("success", "扩展安装", "Applyst 0.3.0 已安装");
         await new Promise((resolve) => setTimeout(resolve, 450));
         connector.connected = true;
         recordActivity("success", "自动配对", "已与桌面应用建立连接");
@@ -195,6 +227,11 @@ async function mock(op, p) {
       return jobs.filter((j) => p.ids?.includes(j.id));
     case "agent_tool":
       if (p.name === "context") return { total: jobs.length };
+      if (p.name === "search_jobs") {
+        await new Promise((resolve) => setTimeout(resolve, 80));
+        const rows = jobs.slice(0, roles.length);
+        return { rows, total: rows.length, result_set_id: "results" };
+      }
       if (p.name === "show_results")
         return { rows: p.session === "demo0" ? [jobs[0], jobs[4], jobs[16]] : [] };
       break;
@@ -277,16 +314,39 @@ window.__TAURI__ = {
           };
           channel.onmessage("data: " + JSON.stringify(chunk) + "\n\n");
         }
-        for (const delta of [
-          { reasoning_content: "本次预览使用**模拟岗位**。" },
-          { reasoning_content: "\n\n比较维度为技术方向和工作地点。" },
-          { content: "这是一条模拟回复，" },
-          { content: "没有调用外部模型。" },
-        ]) {
-          await new Promise((resolve) => setTimeout(resolve, 250));
-          sendChunk({ role: "assistant", ...delta });
+        // Exercise the real tool and Markdown render paths with synthetic stream chunks.
+        const last = p.messages.at(-1);
+        const search = last.role === "user" && last.content === "工具流式测试";
+        const afterSearch = last.role === "tool";
+        const longReply = last.content === "长回复测试" || afterSearch;
+        const answer = longReply
+          ? [
+              "以下为模拟岗位，按技术方向整理。\n\n",
+              ...roles.map(([title, company, city, salary, ...tags]) =>
+                `- **${company} · ${title}**（${city}，${salary}）\n\n  重点关注 ${tags.join(" 和 ")}，可结合项目经历进一步筛选。\n\n`
+              ),
+              "以上为全部模拟岗位。接下来可以按城市或薪资筛选。",
+            ]
+          : ["这是一条模拟回复，", "没有调用外部模型。"];
+        if (!afterSearch) {
+          for (const reasoning_content of ["本次预览使用**模拟岗位**。", "\n\n比较维度为技术方向和工作地点。"]) {
+            await new Promise((resolve) => setTimeout(resolve, 250));
+            sendChunk({ role: "assistant", reasoning_content });
+          }
         }
-        sendChunk({}, "stop");
+        if (search) {
+          sendChunk({ tool_calls: [{
+            index: 0, id: "preview_" + p.trace.turn, type: "function",
+            function: { name: "search_jobs", arguments: "{}" },
+          }] });
+        } else {
+          const chunks = afterSearch ? answer.join("").match(/[\s\S]{1,3}/gu) : answer;
+          for (const content of chunks) {
+            await new Promise((resolve) => setTimeout(resolve, afterSearch ? 17 : 250));
+            sendChunk({ role: "assistant", content });
+          }
+        }
+        sendChunk({}, search ? "tool_calls" : "stop");
         channel.onmessage("data: [DONE]\n\n");
         channel.onmessage(null);
         return;

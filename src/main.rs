@@ -1,4 +1,7 @@
 mod agent;
+mod storage;
+mod plans;
+mod connector;
 mod settings;
 mod lookup;
 mod inbox;
@@ -66,7 +69,13 @@ fn run(app: &App, op: &str, p: V) -> ResultV {
         if !p.is_object() || (p.get("enabled").is_some() && enabled.is_none()) {
             return Err("expected {} or boolean enabled".into());
         }
-        return Ok(state.control(enabled));
+        let active = state.control(enabled);
+        drop(state);
+        if enabled == Some(false) && p["blocked"] == true {
+            let db = Connection::open(&app.path)?;
+            connector::log(&db,"warning","采集停止","请检查专用窗口、登录或验证状态")?;
+        }
+        return Ok(active);
     }
     let db = Connection::open(&app.path)?;
     db.busy_timeout(Duration::from_secs(5))?;
@@ -75,6 +84,8 @@ fn run(app: &App, op: &str, p: V) -> ResultV {
     let s = |k: &str| p[k].as_str().unwrap_or("").trim();
     let exec = |sql: &str| db.execute(sql, [id]);
     let n=match op{
+ "connector"=>return connector::snapshot(app,&db,s("action")),
+ "plan_rows"|"plan_save"|"plan_enqueue"=>return plans::run(&db,op,&p),
  "classification_rules"=>return agent::rules::load(&db),
  "save_classification_rules"=>return agent::rules::save(&db,&p),
  "agent_tool"=>return agent::run(&db,&p),
@@ -130,7 +141,9 @@ fn run(app: &App, op: &str, p: V) -> ResultV {
  "info"=>return Ok(json!({"key":app.key,"path":app.path})),
  "inbox_page"|"inbox_ids"|"assistant_rows"|"explore_jobs"=>return inbox::query(&db,op,&p),
  "list"|"job_detail"=>{
- let mut q=db.prepare("SELECT json_object('id',id,'tags',(SELECT json_group_array(tag) FROM job_tags WHERE job_id=inbox.id),'unavailable',EXISTS(SELECT 1 FROM detail_requests WHERE job_id=inbox.id AND result='unavailable'),'title',title,'company',company,'salary',salary,'location',location,'experience',experience,'description',description,'url',url,'date',collected_at,'body',body,'browserSeen',ba.first_seen,'resumeSeen',ba.resume_seen,'appSent',case when status='sent' then (select finished_at from deliveries where id=inbox.task) end,'status',case when ba.resume_seen is not null and status not in ('sending','review','sent') then 'sent' when contacted=1 and status in ('new','draft') then 'contacted' when status in ('new','draft') then coalesce((select nullif(status,'new') from job_state where job_id=inbox.id),status) else status end,'contacted',contacted,'analysis',analysis,'task',task,'attachment',(select filename from dispatch where dispatch.task=inbox.task),'authorized',(select authorized_until>unixepoch() from dispatch where dispatch.task=inbox.task),'confirmed',confirmed_body,'result',result_detail,'ready',recruiter_key IS NOT NULL) FROM inbox LEFT JOIN job_extra e ON e.job_id=inbox.id LEFT JOIN browser_activity ba ON ba.job_id=inbox.id WHERE inbox.id=?1 OR ?1 IS NULL ORDER BY id DESC")?;
+ let mut q=db.prepare("SELECT json_object('id',id,'tags',(SELECT json_group_array(tag) FROM job_tags WHERE job_id=inbox.id),'unavailable',EXISTS(SELECT 1 FROM detail_requests WHERE job_id=inbox.id AND result='unavailable'),'title',title,'company',company,'salary',salary,'location',location,'experience',experience,'description',description,'url',url,'date',collected_at,'body',body,'browserSeen',first_seen,'resumeSeen',resume_seen,'appSent',case when status='sent' AND task IS NOT NULL then finished_at end,
+ 'status',status,'contacted',contacted,'analysis',analysis,'task',task,'attachment',filename,'authorized',status='queued' AND authorized_until>unixepoch(),
+ 'confirmed',confirmed_body,'result',result_detail,'ready',recruiter_key IS NOT NULL) FROM inbox WHERE inbox.id=?1 OR ?1 IS NULL ORDER BY id DESC")?;
  let mut rows=vec![];
  for row in q.query_map([(op=="job_detail").then_some(id)],|r|r.get::<_,String>(0))?{rows.push(serde_json::from_str::<V>(&row?)?)}
  if op=="job_detail" {return rows.pop().ok_or_else(||"岗位不存在".into())}
@@ -157,16 +170,14 @@ fn run(app: &App, op: &str, p: V) -> ResultV {
    if !matched {continue}
  }
  if !f("title").is_empty(){
- db.execute("INSERT INTO jobs(job_key,url,title,company,salary,location,experience,description,recruiter_key) VALUES(?,?,?,?,?,?,?,?,nullif(?,'')) ON CONFLICT(platform,job_key) DO UPDATE SET last_seen_at=CURRENT_TIMESTAMP,title=excluded.title,company=coalesce(nullif(excluded.company,''),company),salary=coalesce(nullif(excluded.salary,''),salary),location=coalesce(nullif(excluded.location,''),location),experience=coalesce(nullif(excluded.experience,''),experience),description=coalesce(nullif(excluded.description,''),description),recruiter_key=coalesce(excluded.recruiter_key,recruiter_key)",params![key,format!("https://www.zhipin.com/job_detail/{key}.html"),f("title"),f("company"),f("salary"),f("location"),f("experience"),f("description"),f("boss")])?;
+ let job_id:i64=db.query_row("INSERT INTO jobs(job_key,url,title,company,salary,location,experience,description,recruiter_key) VALUES(?,?,?,?,?,?,?,?,nullif(?,'')) ON CONFLICT(platform,job_key) DO UPDATE SET last_seen_at=CURRENT_TIMESTAMP,title=excluded.title,company=coalesce(nullif(excluded.company,''),company),salary=coalesce(nullif(excluded.salary,''),salary),location=coalesce(nullif(excluded.location,''),location),experience=coalesce(nullif(excluded.experience,''),experience),description=coalesce(nullif(excluded.description,''),description),recruiter_key=coalesce(excluded.recruiter_key,recruiter_key) RETURNING id",params![key,format!("https://www.zhipin.com/job_detail/{key}.html"),f("title"),f("company"),f("salary"),f("location"),f("experience"),f("description"),f("boss")],|r|r.get(0))?;
  agent::salary(&db,Some(key))?;
- if op=="lookup_jobs" {
-   ids.insert(db.query_row("SELECT id FROM jobs WHERE platform='boss' AND job_key=?",[key],|r|r.get(0))?);
- }
+ ids.insert(job_id);
  if let Some(tags) = j["tags"].as_array() {
-   let mut add = tx.prepare_cached("INSERT OR IGNORE INTO job_tags(job_id,tag) SELECT id,? FROM jobs WHERE platform='boss' AND job_key=?")?;
+   let mut add = tx.prepare_cached("INSERT OR IGNORE INTO job_tags(job_id,tag) VALUES(?,?)")?;
    for tag in tags.iter().take(64).filter_map(V::as_str).map(str::trim) {
      if !tag.is_empty() && tag.chars().count() <= 64 && !tag.chars().any(char::is_control) {
-       add.execute(params![tag,key])?;
+       add.execute(params![job_id,tag])?;
      }
    }
  }
@@ -177,47 +188,54 @@ fn run(app: &App, op: &str, p: V) -> ResultV {
  }
  let signal = if activity.is_empty() { j["contacted"].as_bool() } else { Some(true) };
  if let Some(contact)=signal {
- if contact {
-   db.execute("INSERT INTO browser_activity(job_id,resume_seen)
-     SELECT id,CASE WHEN ? THEN CURRENT_TIMESTAMP END FROM jobs WHERE platform='boss' AND job_key=?
-     ON CONFLICT(job_id) DO UPDATE SET resume_seen=excluded.resume_seen
-     WHERE browser_activity.resume_seen IS NULL AND excluded.resume_seen IS NOT NULL",
-     params![activity=="resume",key])?;
- }
- db.execute("INSERT INTO job_extra(job_id,contacted) SELECT id,? FROM jobs WHERE platform='boss' AND job_key=? ON CONFLICT(job_id) DO UPDATE SET contacted=excluded.contacted WHERE job_extra.contacted IS NULL OR (job_extra.contacted=0 AND excluded.contacted=1)",params![contact,key])?;
- if contact { db.execute("UPDATE deliveries SET state='cancelled' WHERE job_id=(SELECT id FROM jobs WHERE platform='boss' AND job_key=?) AND state='queued'",[key])?; }
+ db.execute("UPDATE jobs SET contacted=CASE WHEN contacted=1 THEN 1 ELSE ?1 END,
+   first_seen=CASE WHEN ?1 THEN coalesce(first_seen,CURRENT_TIMESTAMP) ELSE first_seen END,
+   resume_seen=CASE WHEN ?2 THEN coalesce(resume_seen,CURRENT_TIMESTAMP) ELSE resume_seen END
+   WHERE platform='boss' AND job_key=?3",params![contact,activity=="resume",key])?;
+ if contact { db.execute("UPDATE delivery_queue SET state='cancelled',authorized_until=0 WHERE job_id=(SELECT id FROM jobs WHERE platform='boss' AND job_key=?) AND state='queued'",[key])?; }
  }
  }
+ if !ids.is_empty() {connector::log(&tx,"success","岗位同步",&format!("同步 {} 个岗位",ids.len()))?;}
  agent::fts::flush(&tx)?;
  tx.commit()?;
  if op=="lookup_jobs" { return Ok(json!(ids)); }
  1
  },
- "save"=>db.execute("INSERT INTO drafts(account_key,job_id,body) VALUES('local',?,?) ON CONFLICT DO UPDATE SET body=excluded.body,updated_at=CURRENT_TIMESTAMP",params![id,s("body")])?,
-
+ "save"=>db.execute("UPDATE jobs SET body=?2,draft_updated_at=CURRENT_TIMESTAMP WHERE id=?1",params![id,s("body")])?,
  "prioritize_detail"=>{
    let tx=db.unchecked_transaction()?;
    db.execute("DELETE FROM detail_requests WHERE job_id=?",[id])?;
    if !s("ticket").is_empty(){
      db.execute("INSERT INTO detail_requests(job_id,ticket) VALUES(?,?)",params![id,s("ticket")])?;
    }
-   db.execute("INSERT INTO job_extra(job_id,checked) VALUES(?,-unixepoch())
-     ON CONFLICT(job_id) DO UPDATE SET checked=excluded.checked",[id])?;
+   if db.execute("UPDATE jobs SET checked=-unixepoch() WHERE id=?",[id])?==0 {return Err("岗位不存在".into())}
    tx.commit()?;
    *DETAIL_WAKE.0.lock().unwrap() = true;
    DETAIL_WAKE.1.notify_one();
    1
  },
  "detail_status"=>return Ok(db.query_row("SELECT result FROM detail_requests WHERE job_id=? AND ticket=?",params![id,s("ticket")],|r|r.get::<_,Option<String>>(0))?.into()),
- "detail_cancel"=>db.execute("UPDATE job_extra SET checked=0 WHERE job_id=? AND checked<0 AND EXISTS(SELECT 1 FROM detail_requests WHERE job_id=? AND ticket=?)",params![id,id,s("ticket")]).map(|_|1)?,
- "detail_done"=>db.execute("UPDATE detail_requests SET result=CASE WHEN ? AND ?='empty' THEN 'unavailable' ELSE ? END WHERE ticket=? AND result IS NULL AND ? IN ('read','empty','blocked')",params![p["unavailable"]==true,s("result"),s("result"),s("ticket"),s("result")])?,
+ "detail_cancel"=>db.execute("UPDATE jobs SET checked=0 WHERE id=? AND checked<0 AND EXISTS(SELECT 1 FROM detail_requests WHERE job_id=? AND ticket=?)",params![id,id,s("ticket")]).map(|_|1)?,
+ "detail_done"=>{
+   let tx=db.unchecked_transaction()?;
+   let changed=db.execute("UPDATE detail_requests SET result=CASE WHEN ? AND ?='empty' THEN 'unavailable' ELSE ? END WHERE ticket=? AND result IS NULL AND ? IN ('read','empty','blocked')",params![p["unavailable"]==true,s("result"),s("result"),s("ticket"),s("result")])?;
+   if changed==1 {
+     let (level,detail)=match s("result") {
+       "read"=>("success","已读取岗位详情"),
+       "blocked"=>("error","补采受阻，已停止"),
+       _ if p["unavailable"]==true=>("warning","岗位不可访问"),
+       _=>("warning","未读取到岗位详情")
+     };
+     connector::log(&tx,level,"详情补采",detail)?;
+   }
+   tx.commit()?;
+   changed
+ },
  "detail"=>{
  let tx=db.unchecked_transaction()?;
- db.execute("INSERT OR IGNORE INTO job_extra(job_id) SELECT id FROM jobs",[])?;
- let row=db.query_row("UPDATE job_extra SET checked=unixepoch() WHERE job_id=(
-   SELECT id FROM jobs JOIN job_extra ON job_id=id
-   WHERE checked<0 ORDER BY checked ASC,id DESC LIMIT 1
- ) RETURNING job_id",[],|r|r.get::<_,i64>(0));
+ let row=db.query_row("UPDATE jobs SET checked=unixepoch() WHERE id=(
+   SELECT id FROM jobs WHERE checked<0 ORDER BY checked ASC,id DESC LIMIT 1
+ ) RETURNING id",[],|r|r.get::<_,i64>(0));
  let result=match row{Ok(k)=>{
    let (url,ticket)=db.query_row("SELECT url,(SELECT ticket FROM detail_requests WHERE job_id=?1 AND result IS NULL) FROM jobs WHERE id=?1",[k],|r|Ok((r.get::<_,String>(0)?,r.get::<_,Option<String>>(1)?)))?;
    if p["companyHint"] == true {
@@ -227,16 +245,10 @@ fn run(app: &App, op: &str, p: V) -> ResultV {
  },Err(rusqlite::Error::QueryReturnedNoRows)=>V::Null,Err(e)=>return Err(e.into())};
  tx.commit()?;return Ok(result)
  },
- "confirm"=>{
- let tx=db.unchecked_transaction()?;
- let attach=p["attach"]==true;
- let n=db.execute("INSERT INTO deliveries(account_key,job_id,recruiter_key,confirmed_body) SELECT 'local',id,recruiter_key,body FROM inbox WHERE id=? AND status='draft' AND NOT EXISTS(SELECT 1 FROM job_state WHERE job_id=inbox.id AND status!='new') AND body=? AND recruiter_key IS NOT NULL AND NOT EXISTS(SELECT 1 FROM job_extra WHERE job_id=? AND contacted=1)",params![id,s("body"),id])?;
- if n==0{return Err("无法加入待投递，请核对沟通状态和草稿".into())}
- db.execute("INSERT INTO dispatch(task,title,company,image,filename) SELECT ?,title,company,iif(?,image,''),iif(?,filename,'') FROM jobs,preferences WHERE jobs.id=? AND (?=0 OR image!='')",params![db.last_insert_rowid(),attach,attach,id,attach]).and_then(|n|if n==1{Ok(n)}else{Err(rusqlite::Error::QueryReturnedNoRows)})?;
- tx.commit()?;1
- },
- "preview"=>return Ok(json!(db.query_row("SELECT image FROM dispatch WHERE task=?",[id],|r|r.get::<_,String>(0))?)),
- "authorize"=>db.execute("UPDATE dispatch SET authorized_until=unixepoch()+90 WHERE task=? AND task IN (SELECT t.id FROM deliveries t JOIN jobs j ON t.job_id=j.id WHERE t.state='queued' AND t.recruiter_key=j.recruiter_key AND j.title=dispatch.title AND j.company=dispatch.company AND NOT EXISTS(SELECT 1 FROM job_extra WHERE job_id=j.id AND contacted=1)) AND NOT EXISTS(SELECT 1 FROM deliveries WHERE state IN ('sending','review'))", [id])?,
+ "confirm"=>return plans::enqueue(&db,id,s("body"),p["attach"]==true,None),
+ "preview"=>return Ok(json!(db.query_row("SELECT image FROM delivery_queue WHERE id=?",[id],|r|r.get::<_,String>(0))?)),
+ "authorize"=>db.execute("UPDATE delivery_queue SET authorized_until=unixepoch()+90
+   WHERE id=? AND id IN (SELECT id FROM eligible_queue) AND authorized_until<=unixepoch()", [id])?,
  "ignored_ids"=>{
    let mut q=db.prepare("SELECT id FROM inbox WHERE status='ignored' AND id IN (SELECT value FROM json_each(?))")?;
    let ids=q.query_map([p["ids"].to_string()],|r|r.get::<_,i64>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -263,12 +275,7 @@ fn run(app: &App, op: &str, p: V) -> ResultV {
      if count as usize != ids.as_array().unwrap().len(){return Err("确认项重复或不属于当前结果".into())}
    }
    let changed = db.execute(
-     "INSERT OR IGNORE INTO ignored(job_id)
-      SELECT id FROM inbox WHERE id IN (SELECT value FROM json_each(?))
-      AND status IN ('new','draft')
-      AND NOT EXISTS(SELECT 1 FROM job_extra WHERE job_id=inbox.id AND contacted=1)
-      AND NOT EXISTS(SELECT 1 FROM job_state WHERE job_id=inbox.id AND status!='new')
-      AND NOT EXISTS(SELECT 1 FROM browser_activity WHERE job_id=inbox.id AND resume_seen IS NOT NULL)",
+     "UPDATE jobs SET ignored=1 WHERE id IN (SELECT id FROM inbox WHERE id IN (SELECT value FROM json_each(?)) AND status IN ('new','draft'))",
      [ids.to_string()])?;
    if let Some(tx)=tx {
      let mut q=db.prepare("SELECT id FROM inbox WHERE status='ignored' AND id IN (SELECT value FROM json_each(?)) ORDER BY id")?;
@@ -282,9 +289,9 @@ fn run(app: &App, op: &str, p: V) -> ResultV {
    if op=="ignore_many" {return Ok(json!(changed))}
    changed
  },
- "restore"=>exec("DELETE FROM ignored WHERE job_id=?")?,
- "cancel"=>exec("UPDATE deliveries SET state='cancelled' WHERE job_id=? AND state IN ('queued','review')")?,
- "sent"=>exec("UPDATE deliveries SET state='sent',finished_at=CURRENT_TIMESTAMP WHERE job_id=? AND state='review'")?,
+ "restore"=>exec("UPDATE jobs SET ignored=0 WHERE id=? AND ignored=1")?,
+ "cancel"=>exec("UPDATE delivery_queue SET state='cancelled',authorized_until=0 WHERE job_id=? AND state IN ('queued','review')")?,
+ "sent"=>exec("UPDATE delivery_queue SET state='sent',finished_at=CURRENT_TIMESTAMP WHERE job_id=? AND state='review'")?,
  "copy"=>{
  let text=s("text");
  if text.is_empty(){return Err("没有可复制的内容".into())}
@@ -300,16 +307,21 @@ fn run(app: &App, op: &str, p: V) -> ResultV {
  },
  "claim"=>{
  let tx=db.unchecked_transaction()?;
- let task=db.query_row("UPDATE deliveries SET state='sending',claimed_at=CURRENT_TIMESTAMP WHERE id=(SELECT min(t.id) FROM deliveries t JOIN dispatch d ON t.id=d.task JOIN jobs j ON j.id=t.job_id WHERE t.state='queued' AND t.account_key='local' AND d.authorized_until>unixepoch() AND j.title=d.title AND j.company=d.company AND j.recruiter_key=t.recruiter_key AND NOT EXISTS(SELECT 1 FROM job_extra WHERE job_id=j.id AND contacted=1)) AND NOT EXISTS(SELECT 1 FROM deliveries WHERE state IN ('sending','review')) RETURNING id",[],|r|r.get::<_,i64>(0));
+ let task=db.query_row("UPDATE delivery_queue SET state='sending',claimed_at=CURRENT_TIMESTAMP,authorized_until=0
+     WHERE id=(SELECT min(id) FROM eligible_queue WHERE authorized_until>unixepoch()) RETURNING id",[],|r|r.get::<_,i64>(0));
  let task=match task{Ok(t)=>t,Err(rusqlite::Error::QueryReturnedNoRows)=>return Ok(V::Null),Err(e)=>return Err(e.into())};
- let data=db.query_row("SELECT json_object('id',t.id,'url',j.url,'boss',t.recruiter_key,'body',t.confirmed_body,'title',j.title,'image',d.image) FROM deliveries t JOIN dispatch d ON d.task=t.id JOIN jobs j ON j.id=t.job_id WHERE t.id=?",[task],|r|r.get::<_,String>(0))?;
+ let data=db.query_row("SELECT json_object('id',t.id,'url',j.url,'boss',t.recruiter_key,'body',t.confirmed_body,'title',j.title,'image',t.image) FROM delivery_queue t JOIN jobs j ON j.id=t.job_id WHERE t.id=?",[task],|r|r.get::<_,String>(0))?;
  tx.commit()?;return Ok(serde_json::from_str(&data)?)
  },
  "result"=>{
  let tx=db.unchecked_transaction()?;
- let changed=db.execute("UPDATE deliveries SET state=?,result_detail=?,finished_at=CURRENT_TIMESTAMP WHERE id=? AND state='sending' AND ? IN ('review','sent','skipped')",params![s("state"),s("detail"),id,s("state")])?;
+ let changed=db.execute("UPDATE delivery_queue SET state=?,result_detail=?,finished_at=CURRENT_TIMESTAMP WHERE id=? AND state='sending' AND ? IN ('review','sent','skipped')",params![s("state"),s("detail"),id,s("state")])?;
  if changed==1 && matches!(s("state"),"sent"|"skipped"){
- db.execute("INSERT INTO job_extra(job_id,contacted) SELECT job_id,1 FROM deliveries WHERE id=? ON CONFLICT(job_id) DO UPDATE SET contacted=1",[id])?;
+ db.execute("UPDATE jobs SET contacted=1 WHERE id=(SELECT job_id FROM delivery_queue WHERE id=?)",[id])?;
+ }
+ if changed==1 {
+   let (level,detail)=match s("state") {"sent"=>("success","已观察到本人消息"),"skipped"=>("warning","已沟通，跳过发送"),_=>("error","结果待核实")};
+   connector::log(&tx,level,"投递",detail)?;
  }
  tx.commit()?;
  changed
@@ -318,6 +330,10 @@ fn run(app: &App, op: &str, p: V) -> ResultV {
  };
     if n == 0 {
         return Err("状态已变化或岗位资料不完整，请刷新".into());
+    }
+    if op == "authorize" {
+        *DETAIL_WAKE.0.lock().unwrap() = true;
+        DETAIL_WAKE.1.notify_one();
     }
     Ok(json!(true))
 }
@@ -340,46 +356,169 @@ async fn call(app: tauri::State<'_, App>, op: String, p: V) -> Result<V, String>
         .await
         .map_err(|e| e.to_string())?
 }
-fn main() {
-    tauri::Builder::default().setup(|a|{
- let dir=a.path().app_data_dir()?;fs::create_dir_all(&dir)?;
- use std::os::unix::fs::PermissionsExt;
- fs::set_permissions(&dir,fs::Permissions::from_mode(0o700))?;
- let file=dir.join("token");
- if !file.exists(){use std::os::unix::fs::OpenOptionsExt;fs::OpenOptions::new().create_new(true).write(true).mode(0o600).open(&file)?.write_all(uuid::Uuid::new_v4().to_string().as_bytes())?}
- let app=App{path:dir.join("data.db"),key:fs::read_to_string(file)?};
- let server=tiny_http::Server::http("127.0.0.1:17639").map_err(|e|e.to_string())?;
- let db=Connection::open(&app.path)?;
- db.execute_batch(include_str!("../schema.sql"))?;
- let _=db.execute("ALTER TABLE jobs ADD COLUMN experience TEXT",[]);
- {let upgrade=db.unchecked_transaction()?;agent::salary(&db,None)?;agent::fts::upgrade(&upgrade)?;agent::trace::upgrade(&upgrade)?;upgrade.commit()?;}
- db.execute("INSERT OR IGNORE INTO dispatch(task,title,company,image,filename) SELECT t.id,j.title,j.company,'','' FROM deliveries t JOIN jobs j ON t.job_id=j.id WHERE t.state='queued'",[])?;
- db.execute("UPDATE dispatch SET authorized_until=0",[])?;
- db.execute("UPDATE deliveries SET state='review',result_detail='应用重启，请核实发送结果' WHERE state='sending'",[])?;
- a.manage(App{path:app.path.clone(),key:app.key.clone()});
- std::thread::spawn(move||for mut req in server.incoming_requests(){
- let mut body=String::new();
- let ok=req.headers().iter().any(|h|h.field.equiv("X-Token")&&h.value.as_str()==app.key);
- let op=req.url().trim_start_matches('/').to_string();
- if ok && op=="detail_wait" {
-   // Leave the HTTP loop available for uploads and delivery results.
-   std::thread::spawn(move || {
-     let (mut ready,_) = DETAIL_WAKE.1.wait_timeout_while(
-       DETAIL_WAKE.0.lock().unwrap(),Duration::from_secs(18),|v| !*v).unwrap();
-     let signal=std::mem::take(&mut *ready);
-     drop(ready);
-     let _=req.respond(tiny_http::Response::from_string(signal.to_string()));
-   });
-   continue;
- }
- let discovery_post = matches!(op.as_str(),"discovery"|"discover_done") && req.method() == &tiny_http::Method::Post;
- let (code,out)=if ok&&(discovery_post||matches!(op.as_str(),"scan"|"jobs"|"detail"|"detail_done"|"claim_v2"|"result"|"ping"))&&req.body_length().unwrap_or(0)<4000000&&req.as_reader().read_to_string(&mut body).is_ok(){
- if op=="ping"{(200,json!(true))}else{match run(&app,if op=="claim_v2"{"claim"}else{&op},serde_json::from_str(&body).unwrap_or_default()){Ok(v)=>(200,v),Err(e)=>(400,json!(e.to_string()))}}
- }else{(403,V::Null)};
- let _=req.respond(tiny_http::Response::from_string(out.to_string()).with_status_code(code));
- });
- Ok(())
- }).invoke_handler(tauri::generate_handler![call,agent_stream]).run(tauri::generate_context!()).expect("Applyst");
+// Tauri panics on a failed setup hook inside the AppKit event loop. Reserve the
+// extension port and prepare the database before running that loop instead.
+fn prepare_app(
+    dir: PathBuf,
+    address: &str,
+) -> Result<(App, tiny_http::Server), Box<dyn std::error::Error>> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let listener = std::net::TcpListener::bind(address).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AddrInUse {
+            format!("本机端口 {address} 已被占用。请先退出旧版 Offer Deck 或其他正在运行的 Applyst 实例，再重新打开。")
+        } else {
+            format!("无法监听 {address}，请检查本机网络设置。{e}")
+        }
+    })?;
+    let server = tiny_http::Server::from_listener(listener, None).map_err(|e| e.to_string())?;
+    fs::create_dir_all(&dir)?;
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+    let file = dir.join("token");
+    if !file.try_exists()? {
+        fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&file)?
+            .write_all(uuid::Uuid::new_v4().to_string().as_bytes())?;
+    }
+    let key = fs::read_to_string(file)?;
+    let path = storage::initialize(&dir)
+        .map_err(|e| format!("无法初始化本地数据库。请保留应用数据目录以便排查。{e}"))?;
+    Ok((App { path, key }, server))
+}
+
+fn main() -> std::process::ExitCode {
+    let context = tauri::generate_context!();
+    // Same macOS Application Support path as Tauri. Initialize before constructing
+    // Tao: a modal alert after dropping an unstarted event loop can re-enter it.
+    let startup = dirs::data_dir()
+        .ok_or_else(|| Box::<dyn std::error::Error>::from("无法定位应用数据目录"))
+        .and_then(|dir| prepare_app(dir.join(&context.config().identifier), "127.0.0.1:17639"));
+    let (app, server) = match startup {
+        Ok(ready) => ready,
+        Err(error) => {
+            eprintln!("Applyst 启动失败：{error}");
+            if let Some(main) = objc2::MainThreadMarker::new() {
+                use objc2_foundation::NSString;
+                let _application = objc2_app_kit::NSApplication::sharedApplication(main);
+                let alert = objc2_app_kit::NSAlert::new(main);
+                alert.setMessageText(&NSString::from_str("无法启动 Applyst"));
+                alert.setInformativeText(&NSString::from_str(&error.to_string()));
+                alert.runModal();
+            }
+            return std::process::ExitCode::FAILURE;
+        }
+    };
+    let desktop = match tauri::Builder::default()
+        .invoke_handler(tauri::generate_handler![call, agent_stream])
+        .build(context)
+    {
+        Ok(desktop) => desktop,
+        Err(error) => {
+            eprintln!("Applyst 初始化窗口失败：{error}");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
+    desktop.manage(App {
+        path: app.path.clone(),
+        key: app.key.clone(),
+    });
+    std::thread::spawn(move || {
+        for req in server.incoming_requests() {
+            extension_request(&app, req);
+        }
+    });
+    desktop.run(|_, _| {});
+    std::process::ExitCode::SUCCESS
+}
+
+#[test]
+fn port_conflict_precedes_migration() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("app");
+    let old = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = old.local_addr().unwrap().to_string();
+    let err = prepare_app(path.clone(), &address)
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(err.contains("Offer Deck") && err.contains(&address));
+    assert!(!path.exists());
+    drop(old);
+    let (app, _server) = prepare_app(path.clone(), &address).unwrap();
+    assert!(app.path.exists());
+    assert!(prepare_app(path, &address).is_err());
+}
+
+fn extension_request(app: &App, mut req: tiny_http::Request) {
+    let mut body = String::new();
+    let header = |name: &'static str| {
+        req.headers()
+            .iter()
+            .find(|h| h.field.equiv(name))
+            .map(|h| h.value.as_str())
+    };
+    let token = header("X-Token").unwrap_or("");
+    let ok = !token.is_empty() && token == app.key;
+    let op = req.url().trim_start_matches('/').to_string();
+    if op == "pair" && req.method() == &tiny_http::Method::Post {
+        let (code, out) = connector::pair(app, token).map_or((403, V::Null), |data| (200, data));
+        let _ =
+            req.respond(tiny_http::Response::from_string(out.to_string()).with_status_code(code));
+        return;
+    }
+    let version = header("X-Applyst-Version");
+    if ok
+        && (matches!(op.as_str(), "claim_v2" | "detail_wait" | "jobs")
+            || (matches!(op.as_str(), "ping" | "discovery") && version.is_some()))
+    {
+        connector::heartbeat(app, version);
+    }
+    if ok && op == "detail_wait" {
+        // Leave the HTTP loop available for uploads and delivery results.
+        std::thread::spawn(move || {
+            let (mut ready, _) = DETAIL_WAKE
+                .1
+                .wait_timeout_while(
+                    DETAIL_WAKE.0.lock().unwrap(),
+                    Duration::from_secs(18),
+                    |v| !*v,
+                )
+                .unwrap();
+            let signal = std::mem::take(&mut *ready);
+            drop(ready);
+            let _ = req.respond(tiny_http::Response::from_string(signal.to_string()));
+        });
+        return;
+    }
+    let discovery_post = matches!(op.as_str(), "discovery" | "discover_done")
+        && req.method() == &tiny_http::Method::Post;
+    let (code, out) = if ok
+        && (discovery_post
+            || matches!(
+                op.as_str(),
+                "scan" | "jobs" | "detail" | "detail_done" | "claim_v2" | "result" | "ping"
+            ))
+        && req.body_length().unwrap_or(0) < 4000000
+        && req.as_reader().read_to_string(&mut body).is_ok()
+    {
+        if op == "ping" {
+            (200, json!(true))
+        } else {
+            match run(
+                app,
+                if op == "claim_v2" { "claim" } else { &op },
+                serde_json::from_str(&body).unwrap_or_default(),
+            ) {
+                Ok(v) => (200, v),
+                Err(e) => (400, json!(e.to_string())),
+            }
+        }
+    } else {
+        (403, V::Null)
+    };
+    let _ = req.respond(tiny_http::Response::from_string(out.to_string()).with_status_code(code));
 }
 
 #[test]

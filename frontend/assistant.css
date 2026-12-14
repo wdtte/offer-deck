@@ -70,6 +70,9 @@
   --field-focus: var(--color-blue-600);
   --composer-surface: var(--card);
   --chat-blue: #0074df;
+  --chat-accent: #b8dbfe;
+  --chat-accent-foreground: #111112;
+  --scroll-thumb: color-mix(in srgb, var(--foreground) 32%, transparent);
   --ring: oklch(0.708 0 0);
   --chart-1: oklch(0.646 0.222 41.116);
   --chart-2: oklch(0.6 0.118 184.704);
@@ -107,6 +110,9 @@
   --input: oklch(1 0 0 / 15%);
   --field-focus: var(--color-blue-500);
   --composer-surface: oklch(0.313 0 0);
+  --chat-accent: var(--chat-blue);
+  --chat-accent-foreground: var(--color-white);
+  --scroll-thumb: color-mix(in srgb, var(--foreground) 36%, transparent);
   --ring: oklch(0.556 0 0);
   --chart-1: oklch(0.488 0.243 264.376);
   --chart-2: oklch(0.696 0.17 162.48);
@@ -129,11 +135,99 @@
     @apply border-border outline-ring/50;
   }
   body {
-    @apply bg-workspace font-normal text-foreground antialiased;
+    @apply select-none bg-workspace font-normal text-foreground antialiased;
+  }
+  input, textarea, [contenteditable="true"], [data-slot="code-editor"],
+  [data-slot="bubble-content"], [data-slot="code-block-content"],
+  [data-slot="alert-description"], [data-slot="drawer-title"],
+  [data-slot="drawer-description"], .whitespace-pre-wrap, p, td, th {
+    @apply select-text;
   }
   b, strong {
     @apply font-semibold;
   }
+}
+
+/* Match native scrollbars to ScrollArea while keeping a wider drag target. */
+[data-slot="scroll-area-thumb"] {
+  background-color: var(--scroll-thumb);
+}
+
+[data-slot="scroll-area-scrollbar"][data-orientation="vertical"] {
+  padding-inline: 2px 3px;
+}
+
+@supports selector(::-webkit-scrollbar) {
+  .scrollbar-thin {
+    scrollbar-width: auto;
+  }
+  /* Switching to a native transparent scrollbar rewraps messages mid-stream. */
+  [data-slot="message-scroller-viewport"][data-autoscrolling] {
+    scrollbar-color: auto;
+  }
+  [data-slot="message-scroller-viewport"][data-autoscrolling]::-webkit-scrollbar-thumb {
+    background-color: transparent;
+  }
+  ::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+  ::-webkit-scrollbar-track,
+  ::-webkit-scrollbar-corner {
+    background: transparent;
+  }
+  ::-webkit-scrollbar-thumb {
+    background: var(--scroll-thumb) padding-box;
+    border: 2px solid transparent;
+    border-radius: 999px;
+  }
+}
+
+@supports not selector(::-webkit-scrollbar) {
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: var(--scroll-thumb) transparent;
+  }
+}
+
+/* Keep Streamdown's horizontal scroller and its dividers between rows. */
+[data-streamdown="table-wrapper"],
+[data-streamdown="table-wrapper"] > div:has(> [data-streamdown="table"]) {
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+}
+
+[data-streamdown="table-header"],
+[data-streamdown="table-row"] {
+  background: transparent;
+  border-bottom-color: color-mix(in srgb, currentColor 14%, transparent);
+}
+
+[data-streamdown="table"] :is(th, td) {
+  padding-block: 0.75rem;
+}
+
+[data-streamdown="table"] :is(th, td):first-child {
+  padding-inline-start: 0;
+}
+
+[data-streamdown="table"] :is(th, td):last-child {
+  padding-inline-end: 0;
+}
+
+/* Only inner tables, code and editable fields should scroll horizontally. */
+html, body, #root {
+  overflow: hidden;
+  overscroll-behavior-x: none;
+}
+
+.workspace-nav,
+[data-slot="scroll-area-viewport"],
+[data-slot="message-scroller-viewport"] {
+  overflow-x: hidden;
+  overscroll-behavior-x: none;
 }
 
 @font-face {
@@ -186,8 +280,8 @@
 }
 
 .chat-panel [data-slot="bubble"][data-align="end"] {
-  --primary: var(--chat-blue);
-  --primary-foreground: var(--color-white);
+  --primary: var(--chat-accent);
+  --primary-foreground: var(--chat-accent-foreground);
 }
 
 .chat-composer [type="submit"] {

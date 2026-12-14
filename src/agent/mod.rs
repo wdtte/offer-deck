@@ -1,6 +1,6 @@
 use super::{inbox, json, params, Connection, ResultV, V};
 use rusqlite::OptionalExtension;
-mod changes;
+pub(crate) mod changes;
 pub(crate) mod trace;
 pub(crate) mod fts;
 mod readonly;
@@ -109,7 +109,7 @@ fn set_ids(db: &Connection, session: &str, key: &str) -> Result<String> {
             .ok_or_else(|| "结果集不存在或不属于当前会话，请重新查询".into()),
     }
 }
-fn date(db: &Connection, s: &str) -> Result<()> {
+pub(crate) fn date(db: &Connection, s: &str) -> Result<()> {
     if s.len() != 10
         || !db.query_row("SELECT date(?1,'+0 days') IS ?1", [s], |r| {
             r.get::<_, bool>(0)

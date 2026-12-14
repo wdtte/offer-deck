@@ -3,13 +3,38 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 async function api(op, data = {}, token) {
   const r = await fetch("http://127.0.0.1:17639/" + op, {
     method: "POST",
-    headers: { "X-Token": token || (await store.get("token")).token },
+    headers: { "X-Token": token || (await store.get("token")).token,
+      "X-Applyst-Version": chrome.runtime.getManifest().version },
+    redirect: "error",
     body: JSON.stringify(data),
     signal: AbortSignal.timeout(op === "detail_wait" ? 22000 : 7000),
   });
   if (!r.ok) throw Error("连接失败，请检查配对码和应用状态");
   return r.json();
 }
+async function connect(token) {
+  if (!token || await api("ping", {}, token) !== true) throw Error("请检查配对码");
+  await store.set({token, status:"已连接，请刷新职位页"});
+  await sync();
+  listenDetails();
+}
+
+async function autoPair() {
+  // Only the desktop-prepared unpacked extension has a one-time ticket.
+  let ticket;
+  try {
+    const file = await fetch(chrome.runtime.getURL("pair.json"), {cache:"no-store"});
+    if (file.ok) ({ticket} = await file.json());
+  } catch {}
+  if (!ticket) return;
+  try {
+    const pair = await api("pair", {}, ticket);
+    await connect(pair.token);
+  } catch {
+    await store.set({status:"自动配对未完成，请在 Connector 重新准备或使用配对码"});
+  }
+}
+
 async function flush() {
   const entries = Object.entries(await store.get()).filter(([k]) =>
     k.startsWith("pending-"),
@@ -74,10 +99,7 @@ chrome.runtime.onMessage.addListener((m, s, reply) => {
     }
     if (s.tab) return;
     if (m.op === "pair") {
-      await api("ping", {}, m.token);
-      await store.set({ token: m.token, status: "已连接，请刷新职位页" });
-      await sync();
-      listenDetails();
+      await connect(m.token);
     }
   })()
     .catch((e) => store.set({ status: String(e) }))
@@ -211,7 +233,7 @@ async function rendered(kind, url) {
 async function halt(kind) {
   await store.set({detailAfter:Date.now()+60000,status:"采集已停止，请检查专用窗口、登录或验证状态"});
   await release(kind,true);
-  await api("discovery",{enabled:false});
+  await api("discovery",{enabled:false,blocked:true});
 }
 async function listenDetails() {
   if (listening || reloading) return;
@@ -250,7 +272,7 @@ async function listenDetails() {
           }
           await sleep(1000);
         } else {
-          await api("detail_wait");
+          if (await api("detail_wait")) poll();
         }
         continue;
       }
@@ -294,7 +316,7 @@ async function listenDetails() {
     if (!reloading && (await store.get("token")).token) setTimeout(listenDetails,5000);
   }
 }
-listenDetails();
+autoPair().finally(listenDetails);
 async function poll() {
   if (busy || reloading) return;
   busy = true;

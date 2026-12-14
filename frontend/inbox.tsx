@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { ThemeProvider, useTheme } from "next-themes";
 import { BriefcaseBusiness, CalendarDays, MessageCircle, Plug, Sun, Moon } from "lucide-react";
@@ -9,6 +9,7 @@ import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/comp
 import { Notifications } from "@/components/notifications";
 import { Assistant } from "./assistant";
 import { Jobs } from "./jobs";
+import { Plans } from "./plans";
 import { Connector } from "./connector";
 import { JobDrawer } from "./job-drawer";
 
@@ -32,7 +33,50 @@ function SidebarTooltip({ children }: { children: string }) {
   );
 }
 
+const editable = 'input, textarea, [contenteditable], [data-slot="code-editor"]';
+
+function selectionScope(element: Element) {
+  // A message can contain multiple paragraphs, list items and table cells.
+  return (
+    element.closest('[data-slot="bubble-content"], [data-slot="code-block-content"]') ??
+    element.closest('.select-text, [data-slot="alert-description"], [data-slot="drawer-title"], [data-slot="drawer-description"]') ??
+    element.closest(".whitespace-pre-wrap, p, td, th")
+  );
+}
+
+function clearSelectionOnBackground(event: PointerEvent) {
+  const target = event.target;
+  if (event.button !== 0 || !(target instanceof Element) || target.closest(editable)) return;
+  const selection = document.getSelection();
+  if (selection && !selection.isCollapsed && !selectionScope(target)) selection.removeAllRanges();
+}
+
+// user-select controls where a drag starts, but it can still cross into another message.
+function containSelection() {
+  const selection = document.getSelection();
+  if (!selection || selection.isCollapsed || !selection.anchorNode || !selection.focusNode) return;
+  const anchor = selection.anchorNode;
+  const element = anchor instanceof Element ? anchor : anchor.parentElement;
+  if (!element || element.closest(editable)) return;
+
+  const scope = selectionScope(element);
+  if (!scope || scope.contains(selection.focusNode)) return;
+
+  const range = selection.getRangeAt(0);
+  const forward = range.startContainer === anchor && range.startOffset === selection.anchorOffset;
+  selection.extend(scope, forward ? scope.childNodes.length : 0);
+}
+
 function App() {
+  useEffect(() => {
+    document.addEventListener("pointerdown", clearSelectionOnBackground);
+    document.addEventListener("selectionchange", containSelection);
+    return () => {
+      document.removeEventListener("pointerdown", clearSelectionOnBackground);
+      document.removeEventListener("selectionchange", containSelection);
+    };
+  }, []);
+
   const [tab, go] = useState("chat");
   const [job, inspect] = useState<number | null>(null);
   const [outbox, showQueue] = useState(0);
@@ -107,7 +151,9 @@ function App() {
         <TabsContent value="jobs" forceMount className="min-w-0 data-[state=inactive]:hidden">
           <Jobs active={tab === "jobs"} outbox={outbox} inspect={inspect} />
         </TabsContent>
-        <TabsContent value="plans" data-tauri-drag-region />
+        <TabsContent value="plans" className="min-w-0 overflow-y-auto">
+          <Plans inspect={inspect} />
+        </TabsContent>
         <TabsContent
           value="connector"
           forceMount
@@ -116,7 +162,9 @@ function App() {
           <Connector active={tab === "connector"} />
         </TabsContent>
       </Tabs>
-      {job !== null && <JobDrawer key={job} id={job} close={() => inspect(null)} />}
+      {job !== null && (
+        <JobDrawer key={job} id={job} showApplication={tab !== "jobs"} close={() => inspect(null)} />
+      )}
       <Notifications chat={tab === "chat"} />
     </TooltipProvider>
   );

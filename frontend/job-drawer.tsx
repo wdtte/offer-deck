@@ -129,7 +129,13 @@ export function Batch({ query, count }: { query: object; count: number }) {
     </>
   );
 }
-export function JobDrawer({ id, close }: { id: number; close: () => void }) {
+type JobDrawerProps = {
+  id: number;
+  showApplication: boolean;
+  close: () => void;
+};
+
+export function JobDrawer({ id, showApplication, close }: JobDrawerProps) {
   const [row, set] = useState<Detail>();
   const [body, edit] = useState("");
   const [image, preview] = useState("");
@@ -154,7 +160,7 @@ export function JobDrawer({ id, close }: { id: number; close: () => void }) {
           next.attachment,
         ]);
         if (!live) return;
-        if (snapshot !== key) {
+        if (showApplication && snapshot !== key) {
           check(false);
           include(false);
           preview("");
@@ -181,8 +187,10 @@ export function JobDrawer({ id, close }: { id: number; close: () => void }) {
       live = false;
       clearTimeout(timer);
     };
-  }, [id]);
-  const editable = row && ["new", "draft"].includes(row.status);
+  }, [id, showApplication]);
+  const canIgnore = row && ["new", "draft"].includes(row.status);
+  const editable = showApplication && canIgnore;
+  const canVerify = showApplication && row?.status === "queued" && !row.authorized;
   function dismiss() {
     if (busy) return;
     if (editable && body !== (row.body ?? "")) ask(true);
@@ -201,7 +209,7 @@ export function JobDrawer({ id, close }: { id: number; close: () => void }) {
         return;
       }
       if (op === "authorize") {
-        if (!checked || row.status !== "queued" || !row.task || row.authorized) return;
+        if (!canVerify || !checked || !row.task) return;
         await call(op, { id: row.task });
       } else {
         const p = { id, body: body.trim(), attach };
@@ -309,28 +317,30 @@ export function JobDrawer({ id, close }: { id: number; close: () => void }) {
                           ? "页面显示可发起沟通"
                           : "沟通状态未知"}
               </p>
-              <FieldGroup>
-                {(editable || body) && (
-                  <Field>
-                    <FieldLabel htmlFor="draft">打招呼文案</FieldLabel>
-                    <Textarea
-                      id="draft"
-                      placeholder="写一段自我介绍…"
-                      value={body}
-                      disabled={busy}
-                      readOnly={!editable}
-                      onChange={(e) => edit(e.target.value)}
-                    />
-                  </Field>
-                )}
-                {editable && image && (
-                  <Field orientation="horizontal">
-                    <Checkbox id="attach" checked={attach} onCheckedChange={(v) => include(!!v)} />
-                    <FieldLabel htmlFor="attach">附上图片简历</FieldLabel>
-                  </Field>
-                )}
-                {image && (editable || !!row.task) && <Resume image={image} filename={filename} />}
-              </FieldGroup>
+              {showApplication && (
+                <FieldGroup>
+                  {(editable || body) && (
+                    <Field>
+                      <FieldLabel htmlFor="draft">打招呼文案</FieldLabel>
+                      <Textarea
+                        id="draft"
+                        placeholder="写一段自我介绍…"
+                        value={body}
+                        disabled={busy}
+                        readOnly={!editable}
+                        onChange={(e) => edit(e.target.value)}
+                      />
+                    </Field>
+                  )}
+                  {editable && image && (
+                    <Field orientation="horizontal">
+                      <Checkbox id="attach" checked={attach} onCheckedChange={(v) => include(!!v)} />
+                      <FieldLabel htmlFor="attach">附上图片简历</FieldLabel>
+                    </Field>
+                  )}
+                  {image && (editable || !!row.task) && <Resume image={image} filename={filename} />}
+                </FieldGroup>
+              )}
               {row.result && (
                 <Alert>
                   <AlertDescription>{row.result}</AlertDescription>
@@ -341,7 +351,7 @@ export function JobDrawer({ id, close }: { id: number; close: () => void }) {
                   <AlertDescription>请先打开原岗位补全招聘者信息。</AlertDescription>
                 </Alert>
               )}
-              {row.status === "queued" && (
+              {showApplication && row.status === "queued" && (
                 <Alert>
                   <AlertTitle>
                     {row.authorized ? "已授权，等待扩展领取" : "核对本次投递"}
@@ -360,7 +370,7 @@ export function JobDrawer({ id, close }: { id: number; close: () => void }) {
               )}
             </div>
             <DrawerFooter>
-              {row.status === "queued" && !row.authorized && (
+              {canVerify && (
                 <Field orientation="horizontal">
                   <Checkbox
                     id="verify"
@@ -371,11 +381,13 @@ export function JobDrawer({ id, close }: { id: number; close: () => void }) {
                 </Field>
               )}
               <div className="flex flex-wrap justify-end gap-2">
+                {canIgnore && (
+                  <Button variant="ghost" disabled={busy} onClick={() => action("ignore")}>
+                    忽略
+                  </Button>
+                )}
                 {editable && (
                   <>
-                    <Button variant="ghost" disabled={busy} onClick={() => action("ignore")}>
-                      忽略
-                    </Button>
                     <Button
                       variant="outline"
                       disabled={busy || !body.trim()}
@@ -401,7 +413,7 @@ export function JobDrawer({ id, close }: { id: number; close: () => void }) {
                     <Button variant="outline" disabled={busy} onClick={() => action("cancel")}>
                       撤回到草稿
                     </Button>
-                    {!row.authorized && (
+                    {canVerify && (
                       <Button
                         disabled={
                           busy || !checked || !row.confirmed || !!(row.attachment && !image)

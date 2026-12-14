@@ -197,3 +197,37 @@ async function checkDiagnostics() {
   assert.ok(!JSON.stringify(storage).includes(job.url));
 }
 checkDiagnostics().catch(error=>{console.error(error);process.exitCode=1});
+
+async function checkPairing() {
+  const saved = {};
+  const requests = [];
+  let valid = false;
+  let ticket;
+  const pair = vm.runInNewContext(source.slice(0,source.indexOf("async function flush()")) + ";autoPair", {
+    chrome: {
+      runtime: {getManifest: () => ({version: "0.3.0"}), getURL: file => file},
+      storage: {local: {set: async values => Object.assign(saved, values)}},
+    },
+    AbortSignal, sync: async () => {}, listenDetails: () => {},
+    fetch: async (url, options) => {
+      if (url === "pair.json") return {ok: !!ticket, json: async () => ({ticket})};
+      assert.equal(options.redirect, "error");
+      assert.equal(options.headers["X-Applyst-Version"], "0.3.0");
+      const op = url.split("/").pop();
+      requests.push(op);
+      assert.equal(options.headers["X-Token"], op === "pair" ? ticket : "mock-token");
+      return {ok: true, json: async () => op === "pair" ? {token: "mock-token"} : valid};
+    },
+  });
+  await pair();
+  assert.deepEqual(requests, []);
+  ticket = "one-use";
+  await pair();
+  assert.equal(saved.token, undefined);
+  assert.ok(!saved.status.includes(ticket));
+  valid = true;
+  await pair();
+  assert.deepEqual(requests, ["pair","ping","pair","ping"]);
+  assert.equal(saved.token, "mock-token");
+}
+checkPairing().catch(error => { console.error(error); process.exitCode=1; });

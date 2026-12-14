@@ -19,6 +19,7 @@ import {
   MessageScrollerContent,
   MessageScrollerItem,
   MessageScrollerButton,
+  useMessageScroller,
   useMessageScrollerVisibility,
 } from "@/components/ui/message-scroller";
 import { ChatMessage, reactionKey, readReactions } from "./ai-elements/message";
@@ -159,6 +160,81 @@ const measureHeader = measureChatInset("--chat-header");
 const measureComposer = measureChatInset("--chat-composer");
 const measureInput = measureChatInset("--chat-input");
 
+function ChatViewport({ sendCount, streaming, children }: {
+  sendCount: number;
+  streaming: boolean;
+  children: React.ReactNode;
+}) {
+  const { scrollToEnd } = useMessageScroller();
+  const viewport = React.useRef<HTMLDivElement>(null);
+  const content = React.useRef<HTMLDivElement>(null);
+  const following = React.useRef(true);
+  const dragging = React.useRef(false);
+
+  React.useLayoutEffect(() => {
+    following.current = true;
+    if (sendCount > 0) scrollToEnd();
+  }, [sendCount, scrollToEnd]);
+
+  // Tool steps, wrapping and Markdown can resize independently of text deltas.
+  // A resize can clamp scrollTop, so only user input should pause following.
+  React.useLayoutEffect(() => {
+    const pane = viewport.current;
+    const list = content.current;
+    if (!pane || !list || !sendCount) return;
+    const follow = () => {
+      if (following.current && pane.clientHeight > 0) scrollToEnd();
+    };
+    const observer = new ResizeObserver(follow);
+    observer.observe(list, { box: "border-box" });
+    observer.observe(pane);
+    const endDrag = () => { dragging.current = false; };
+    window.addEventListener("pointerup", endDrag, true);
+    window.addEventListener("pointercancel", endDrag, true);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener("pointerup", endDrag, true);
+      window.removeEventListener("pointercancel", endDrag, true);
+    };
+  }, [sendCount, scrollToEnd]);
+
+  React.useLayoutEffect(() => {
+    if (!sendCount || streaming) return;
+    const frame = requestAnimationFrame(() => {
+      if (following.current) scrollToEnd();
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [streaming, sendCount, scrollToEnd]);
+
+  return (
+    <MessageScrollerViewport
+      ref={viewport}
+      role="log"
+      className="scroll-fade-none scroll-pt-(--chat-header) scroll-pb-(--chat-tools) [overflow-anchor:none]"
+      onWheel={(event) => {
+        if (event.deltaY < 0 && Math.abs(event.deltaY) > Math.abs(event.deltaX))
+          following.current = false;
+      }}
+      onKeyDown={(event) => {
+        if (["ArrowUp", "PageUp", "Home"].includes(event.key)) following.current = false;
+      }}
+      onPointerDown={() => { dragging.current = true; }}
+      onScroll={({ currentTarget: pane }) => {
+        const gap = pane.scrollHeight - pane.clientHeight - pane.scrollTop;
+        if (gap <= 8) following.current = true;
+        else if (dragging.current) following.current = false;
+      }}
+    >
+      <MessageScrollerContent
+        ref={content}
+        className="mx-auto w-full max-w-3xl gap-2 px-5 pt-(--chat-header) pb-(--chat-tools)"
+      >
+        {children}
+      </MessageScrollerContent>
+    </MessageScrollerViewport>
+  );
+}
+
 function LatestMessagesButton({ total }: { total: number }) {
   const { visibleMessageIds } = useMessageScrollerVisibility();
   const lastVisible = visibleMessageIds.at(-1);
@@ -167,7 +243,7 @@ function LatestMessagesButton({ total }: { total: number }) {
     <MessageScrollerButton
       variant="default"
       size="default"
-      className="static translate-x-0 rounded-full border-transparent bg-(--chat-blue) text-xs font-semibold text-white tabular-nums hover:bg-(--chat-blue) hover:text-white hover:brightness-95"
+      className="static translate-x-0 rounded-full border-transparent bg-(--chat-accent) text-xs font-semibold text-(color:--chat-accent-foreground) tabular-nums hover:bg-(--chat-accent) hover:text-(color:--chat-accent-foreground) hover:brightness-95"
       aria-label={`回到最新消息，下方还有 ${count} 条消息`}
     >
       {count} {count === 1 ? "message" : "messages"}
@@ -228,6 +304,7 @@ export function Assistant({
   const [drafts, edit] = React.useState<Record<number, string>>({});
   const [errors, report] = React.useState<Record<number, string>>({});
   const [messages, setMessages] = React.useState<ModelMessage[]>([]);
+  const [sendCount, setSendCount] = React.useState(0);
   const [chatToolbar, setChatToolbar] = React.useState<HTMLDivElement | null>(null);
   const [replyIndex, setReplyIndex] = React.useState<number | null>(null);
   // Reserve the next bubble without adding a placeholder to the model history.
@@ -619,6 +696,7 @@ export function Assistant({
       return output;
     }
     setMessages(history);
+    setSendCount((count) => count + 1);
     type("");
     runAgent(async (signal) => {
       await save(history);
@@ -1193,8 +1271,7 @@ export function Assistant({
             {messages.length > 0 && (
               <MessageScrollerProvider key={session} autoScroll defaultScrollPosition="end">
                 <MessageScroller className="chat-edges absolute inset-x-0 top-0 bottom-(--chat-input) isolate h-auto">
-                  <MessageScrollerViewport role="log" className="scroll-fade-none scroll-pt-(--chat-header) scroll-pb-(--chat-tools)">
-                    <MessageScrollerContent className="mx-auto w-full max-w-3xl gap-2 px-5 pt-(--chat-header) pb-(--chat-tools)">
+                  <ChatViewport sendCount={sendCount} streaming={replyIndex !== null}>
                       {displayMessages.map((m, i) => {
                         const user = m.role === "user";
                         const hasTrace = !!(traces[i]?.length || reasoning[i]?.length);
@@ -1220,8 +1297,7 @@ export function Assistant({
                           </MessageScrollerItem>
                         );
                       })}
-                    </MessageScrollerContent>
-                  </MessageScrollerViewport>
+                  </ChatViewport>
                   {chatToolbar && createPortal(
                     <LatestMessagesButton total={displayMessages.length} />,
                     chatToolbar,

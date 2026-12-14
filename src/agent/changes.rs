@@ -43,11 +43,11 @@ fn targets(db: &Connection, s: &str, a: &V, name: &str) -> Result<Vec<i64>> {
 // Snapshot only editable data, plus facts needed to reject stale confirmations.
 fn snapshot(db: &Connection, s: &str, ids: &[i64]) -> ResultV {
     let sql=format!("{} SELECT json_object('id',j.id,'title',j.title,'company',j.company,'phase',phase,'salary',salary,
-    'ignored',EXISTS(SELECT 1 FROM ignored WHERE job_id=j.id),
+    'ignored',j.ignored,
     'pool',(SELECT json_object('draft',draft) FROM assistant_jobs WHERE session=?1 AND kind='pool' AND job=j.id),
     'state',(SELECT json_object('status',status,'reason',reason,'note',note,'tags',tags) FROM job_state WHERE job_id=j.id),
     'enrichment',json_object('tech_tags',tech_tags,'summary',summary,'seniority',seniority),
-    'items',(SELECT json_group_array(json_object('id',a.id,'plan',a.plan_id,'date',scheduled_date,'priority',priority,'status',a.status) ORDER BY a.id)
+    'items',(SELECT json_group_array(json_patch(json_object('id',a.id,'plan',a.plan_id,'date',scheduled_date,'priority',priority,'status',a.status),json_object('greeting',a.greeting)) ORDER BY a.id)
        FROM apply_plan_items a JOIN apply_plans p ON p.id=a.plan_id WHERE p.session=?1 AND a.job_id=j.id))
     FROM scoped j JOIN (SELECT key,value FROM json_each(?2)) x ON x.value=j.id ORDER BY x.key",scope());
     inbox::records(db.prepare(&sql)?, params![s, json!(ids).to_string()])
@@ -62,9 +62,9 @@ fn restore(db: &Connection, s: &str, before: &V, after: &V) -> Result<()> {
         let id = r["id"].as_i64().ok_or("无效的历史岗位")?;
         if r["ignored"] != old["ignored"] {
             if r["ignored"] == 1 {
-                db.execute("INSERT INTO ignored VALUES(?)", [id])?;
+                db.execute("UPDATE jobs SET ignored=1 WHERE id=?", [id])?;
             } else {
-                db.execute("DELETE FROM ignored WHERE job_id=?", [id])?;
+                db.execute("UPDATE jobs SET ignored=0 WHERE id=?", [id])?;
             }
         }
         if r["pool"] != old["pool"] {
@@ -111,14 +111,14 @@ fn restore(db: &Connection, s: &str, before: &V, after: &V) -> Result<()> {
             db.execute("DELETE FROM apply_plan_items WHERE job_id=? AND plan_id IN (SELECT id FROM apply_plans WHERE session=?)",params![id,s])?;
             for item in r["items"].as_array().unwrap() {
                 db.execute(
-                    "INSERT INTO apply_plan_items VALUES(?,?,?,?,?,?)",
+                    "INSERT INTO apply_plan_items VALUES(?,?,?,?,?,?,?)",
                     params![
                         item["id"].as_i64(),
                         field(item, "plan"),
                         id,
                         field(item, "date"),
                         item["priority"].as_i64(),
-                        field(item, "status")
+                        field(item, "status"), item["greeting"].as_str()
                     ],
                 )?;
             }
@@ -205,10 +205,13 @@ fn schedule(db: &Connection, s: &str, key: &str, a: &V, ids: &[i64]) -> Result<(
     }
     Ok(())
 }
-fn update_item(db: &Connection, s: &str, a: &V) -> Result<()> {
+pub(crate) fn update_item(db: &Connection, s: &str, a: &V) -> Result<()> {
     let id = a["item_id"].as_i64().ok_or("请提供计划项编号")?;
     if let Some(d) = a["scheduled_date"].as_str() {
         date(db, d)?
+    }
+    if db.query_row("SELECT EXISTS(SELECT 1 FROM delivery_queue WHERE item_id=? AND state!='cancelled')",[id], |r| r.get::<_,bool>(0))? {
+        return Err("该计划已入队，请先核对投递状态".into());
     }
     let changed=db.execute("UPDATE apply_plan_items SET scheduled_date=coalesce(?1,scheduled_date),priority=coalesce(?2,priority),status=coalesce(?3,status)
      WHERE id=?4 AND plan_id IN (SELECT id FROM apply_plans WHERE session=?5 AND coalesce(?1,scheduled_date) BETWEEN starts AND ends)",
@@ -239,10 +242,10 @@ fn change_job(db: &Connection, s: &str, name: &str, a: &V, row: &V) -> Result<()
                 return Err(format!("岗位 {id} 已处理或正在投递，请缩小范围后重试").into());
             }
             if target == "ignored" {
-                db.execute("INSERT OR IGNORE INTO ignored VALUES(?)", [id])?;
+                db.execute("UPDATE jobs SET ignored=1 WHERE id=?", [id])?;
             }
             if target == "new" {
-                db.execute("DELETE FROM ignored WHERE job_id=?", [id])?;
+                db.execute("UPDATE jobs SET ignored=0 WHERE id=?", [id])?;
             }
             if target == "candidate" {
                 db.execute(
