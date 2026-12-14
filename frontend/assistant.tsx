@@ -6,16 +6,72 @@ import { localDate, renderPrompt, rules } from "./prompt";
 import { labels, phase, useConfirmation, PlanTable, type Plan } from "./agent-actions";
 import * as React from "react";
 import { createPortal } from "react-dom";
+
 import { streamText, stepCountIs, tool, type ModelMessage } from "ai";
 import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
 
-import { Trace, type Invocation } from "./ai-elements/trace";
-import { Textarea } from "./textarea";
-import { Conversation, ConversationContent } from "./ai-elements/conversation";
-import { Message, MessageContent, MessageResponse } from "./ai-elements/message";
-import { Sparkles, ArrowUp, PanelRightClose, Plus, X, Trash2 } from "lucide-react";
-import { Button } from "./button";
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "./table";
+import { Trace, type Invocation, type ReasoningPart } from "./ai-elements/trace";
+import { Textarea } from "@/components/ui/textarea";
+import {
+  MessageScrollerProvider,
+  MessageScroller,
+  MessageScrollerViewport,
+  MessageScrollerContent,
+  MessageScrollerItem,
+  MessageScrollerButton,
+  useMessageScrollerVisibility,
+} from "@/components/ui/message-scroller";
+import { ChatMessage, reactionKey, readReactions } from "./ai-elements/message";
+import { toast } from "sonner";
+import {
+  ArrowUp,
+  ChevronDown,
+  Square,
+  ExternalLink,
+  Mic,
+  Plus,
+  X,
+  Search,
+  ListFilter,
+  Bookmark,
+  History,
+  CalendarDays,
+} from "lucide-react";
+import { Button } from "@/components/ui/button";
+import { ButtonGroup } from "@/components/ui/button-group";
+import {
+  InputGroup,
+  InputGroupAddon,
+  InputGroupInput,
+  InputGroupTextarea,
+  InputGroupButton,
+} from "@/components/ui/input-group";
+import { Alert, AlertDescription, AlertAction } from "@/components/ui/alert";
+import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
+import { Progress } from "@/components/ui/progress";
+import { Checkbox } from "@/components/ui/checkbox";
+import { ScrollArea } from "@/components/ui/scroll-area";
+import { Empty, EmptyHeader, EmptyTitle } from "@/components/ui/empty";
+import {
+  Dialog,
+  DialogContent,
+  DialogTitle,
+  DialogDescription,
+  DialogHeader,
+} from "@/components/ui/dialog";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@/components/ui/table";
+import { call } from "./desktop";
+import { SessionRow, sessionTitleKey, type Session } from "./session-row";
+import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "@/components/ui/resizable";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { cn } from "./cn";
 
 type Job = {
   id: number;
@@ -30,29 +86,55 @@ type Job = {
   ready: boolean;
   body?: string;
 };
-const call = (op: string, p = {}) => (window as any).__TAURI__.core.invoke("call", { op, p });
 const available = (ids: number[] | null): Promise<Job[]> => call("assistant_rows", { ids });
 const invoke = (session: string, name: string, args: object = {}, params: object = {}) =>
   call("agent_tool", { session, name, args, ...params });
+// Native calls cannot be recalled. Stop waiting and discard late read results.
+function readWhileActive<T>(signal: AbortSignal, read: () => Promise<T>): Promise<T> {
+  signal.throwIfAborted();
+  return new Promise((resolve, reject) => {
+    const stop = () => reject(signal.reason);
+    signal.addEventListener("abort", stop, { once: true });
+    read().then(resolve, reject).finally(() => signal.removeEventListener("abort", stop));
+  });
+}
+
 const modelFor = (context: TraceContext) =>
   createOpenAICompatible({
     name: "desktop",
     baseURL: "https://desktop.invalid",
     fetch: async (_, init) => {
+      const signal = init?.signal;
+      signal?.throwIfAborted();
       const core = (window as any).__TAURI__.core;
       const p = JSON.parse(String(init?.body));
       p.trace = { ...context, step: ++context.step };
       const encoder = new TextEncoder();
+      let closed = false;
       const body = new ReadableStream({
         start(controller) {
+          const abort = () => {
+            if (!closed) controller.error(signal?.reason);
+            closed = true;
+          };
+          signal?.addEventListener("abort", abort, { once: true });
           const channel = new core.Channel();
           channel.onmessage = (line: string | null) => {
-            if (line === null) controller.close();
-            else controller.enqueue(encoder.encode(line));
+            if (closed) return;
+            if (line === null) {
+              closed = true;
+              controller.close();
+            } else controller.enqueue(encoder.encode(line));
           };
           core
             .invoke("agent_stream", { p, channel })
-            .catch((error: unknown) => controller.error(new Error(String(error))));
+            .catch((error: unknown) => {
+              if (!closed) controller.error(new Error(String(error)));
+            })
+            .finally(() => signal?.removeEventListener("abort", abort));
+        },
+        cancel() {
+          closed = true;
         },
       });
       return new Response(body, {
@@ -61,13 +143,63 @@ const modelFor = (context: TraceContext) =>
     },
   }).chatModel("configured");
 
-export function Assistant() {
-  const [open, toggle] = React.useState(false);
+// Reserve room for the floating header and tools above the opaque input.
+function measureChatInset(property: string) {
+  return (element: HTMLElement) => {
+    const panel = element.closest("main")!;
+    const update = () => panel.style.setProperty(property, `${element.offsetHeight}px`);
+    update();
+    const observer = new ResizeObserver(update);
+    observer.observe(element, { box: "border-box" });
+    return () => observer.disconnect();
+  };
+}
+
+const measureHeader = measureChatInset("--chat-header");
+const measureComposer = measureChatInset("--chat-composer");
+const measureInput = measureChatInset("--chat-input");
+
+function LatestMessagesButton({ total }: { total: number }) {
+  const { visibleMessageIds } = useMessageScrollerVisibility();
+  const lastVisible = visibleMessageIds.at(-1);
+  const count = lastVisible === undefined ? total : Math.max(1, total - Number(lastVisible) - 1);
+  return (
+    <MessageScrollerButton
+      variant="default"
+      size="default"
+      className="static translate-x-0 rounded-full border-transparent bg-(--chat-blue) text-xs font-semibold text-white tabular-nums hover:bg-(--chat-blue) hover:text-white hover:brightness-95"
+      aria-label={`回到最新消息，下方还有 ${count} 条消息`}
+    >
+      {count} {count === 1 ? "message" : "messages"}
+      <ChevronDown aria-hidden="true" />
+    </MessageScrollerButton>
+  );
+}
+
+export function Assistant({
+  open,
+  inspect,
+  outbox,
+}: {
+  open: boolean;
+  inspect: (id: number) => void;
+  outbox: () => void;
+}) {
+  const [search, filter] = React.useState("");
+  const [historyOpen, historyToggle] = React.useState(false);
+  const [details, expand] = React.useState(false);
   const [page, show] = React.useState<"results" | "pool" | "plan" | null>(null);
   const [jobs, setJobs] = React.useState<Job[]>([]);
 
   const [pool, setPool] = React.useState<number[]>([]);
-  const panelOpen = React.useRef(false);
+  const panelOpen = React.useRef(open);
+  React.useLayoutEffect(() => {
+    panelOpen.current = open;
+    if (!open) {
+      confirmChange.cancel();
+      expand(false);
+    }
+  }, [open]);
   const confirmChange = useConfirmation();
   const [mode, setMode] = React.useState<"browse" | "triage">("browse");
   const [handle, setHandle] = React.useState("results");
@@ -96,10 +228,30 @@ export function Assistant() {
   const [drafts, edit] = React.useState<Record<number, string>>({});
   const [errors, report] = React.useState<Record<number, string>>({});
   const [messages, setMessages] = React.useState<ModelMessage[]>([]);
+  const [chatToolbar, setChatToolbar] = React.useState<HTMLDivElement | null>(null);
+  const [replyIndex, setReplyIndex] = React.useState<number | null>(null);
+  // Reserve the next bubble without adding a placeholder to the model history.
+  const displayMessages = replyIndex === messages.length
+    ? [...messages, { role: "assistant", content: "" }]
+    : messages;
+  const [reactions, setReactions] = React.useState<Record<number, string>>({});
+  function toggleReaction(index: number, emoji: string) {
+    const next = { ...reactions };
+    if (next[index] === emoji) delete next[index];
+    else next[index] = emoji;
+    setReactions(next);
+    try {
+      if (Object.keys(next).length) localStorage.setItem(reactionKey(session), JSON.stringify(next));
+      else localStorage.removeItem(reactionKey(session));
+    } catch {
+      toast.error("表情仅在本次会话中可见，无法保存到本机");
+    }
+  }
   const [traces, setTraces] = React.useState<Record<number, Invocation[]>>({});
+  const [reasoning, setReasoning] = React.useState<Record<number, ReasoningPart[]>>({});
   const [input, type] = React.useState("");
   const [session, setSession] = React.useState("");
-  const [sessions, setSessions] = React.useState<{ id: string; title: string }[]>([]);
+  const [sessions, setSessions] = React.useState<Session[]>([]);
   const initialized = React.useRef(false);
   async function switchSession(id: string) {
     await writes.current;
@@ -110,12 +262,17 @@ export function Assistant() {
     const data = id ? await call("session_read", { session: id }) : { messages: [], traces: {} };
     const key = data.handle || "results";
     const result = id
-      ? await invoke(id, "show_results", { result_set_id: key, include_ignored: !!data.includeIgnored })
+      ? await invoke(id, "show_results", {
+          result_set_id: key,
+          include_ignored: !!data.includeIgnored,
+        })
       : { rows: [] };
     const restored =
       data.view === "plan"
         ? await invoke(id, "get_plan", { plan_id: data.planId }).catch(() => null)
         : null;
+    expand(false);
+    historyToggle(false);
     setPlan(restored);
     setHandle(key);
     setIgnored(!!data.includeIgnored);
@@ -127,7 +284,9 @@ export function Assistant() {
     setMode(data.mode === "triage" ? "triage" : "browse");
     setSession(id);
     setMessages(data.messages);
+    setReactions(id ? readReactions(id) : {});
     setTraces(data.traces ?? {});
+    setReasoning({});
     type("");
     setPoolRows(current);
     setJobs(result.rows);
@@ -147,23 +306,45 @@ export function Assistant() {
         localStorage.removeItem("offerCandidates");
       }
       const list = await call("session_list");
-      setSessions(list);
+      setSessions(
+        list.map((s: Session) => ({
+          ...s,
+          title: localStorage.getItem(sessionTitleKey(s.id)) || s.title,
+        })),
+      );
       if (list.length) await switchSession(list[0].id);
     });
   }, [open]);
   const composer = React.useRef<HTMLTextAreaElement>(null);
+  // Older WebKit lacks field-sizing: content. Refit wrapped lines on width changes.
   React.useLayoutEffect(() => {
     const field = composer.current;
-    if (!field) return;
-    const resize = () => {
+    if (!field || CSS.supports("field-sizing", "content")) return;
+    let width = field.clientWidth;
+    const fit = () => {
       field.style.height = "auto";
       field.style.height = field.scrollHeight + "px";
     };
-    resize();
-    window.addEventListener("resize", resize);
-    return () => window.removeEventListener("resize", resize);
-  }, [input, open]);
+    fit();
+    const observer = new ResizeObserver(() => {
+      if (width === field.clientWidth) return;
+      width = field.clientWidth;
+      fit();
+    });
+    observer.observe(field);
+    return () => observer.disconnect();
+  }, [input]);
+
   const [busy, status] = React.useState("");
+  const [agent, setAgent] = React.useState<AbortController | null>(null);
+  function stopAgent() {
+    if (!agent || agent.signal.aborted) return;
+    agent.abort();
+    confirmChange.cancel();
+    setReplyIndex(null);
+    setAgent(null);
+    composer.current?.focus();
+  }
   const [error, warn] = React.useState("");
   const candidates = poolRows;
   const visible = page === "pool" ? candidates : jobs;
@@ -185,7 +366,9 @@ export function Assistant() {
   async function remember(ids: number[], owner = session) {
     await writes.current;
     await call("session_set_jobs", { session: owner, kind: "pool", ids });
-    edit((prev) => Object.fromEntries(Object.entries(prev).filter(([id]) => ids.includes(Number(id)))));
+    edit((prev) =>
+      Object.fromEntries(Object.entries(prev).filter(([id]) => ids.includes(Number(id)))),
+    );
     report((prev) =>
       Object.fromEntries(Object.entries(prev).filter(([id]) => ids.includes(Number(id)))),
     );
@@ -193,32 +376,28 @@ export function Assistant() {
     setPoolRows((prev) => prev.filter((row) => ids.includes(row.id)));
   }
   React.useEffect(() => {
-    document.body.classList.toggle("chat-open", open);
-    if (open && session) refresh(session, handle, includeIgnored).catch((e: unknown) => warn(String(e)));
+    if (open && session && !busy)
+      refresh(session, handle, includeIgnored).catch((e) => warn(String(e)));
   }, [open]);
-  React.useEffect(() => {
-    const leave = () => navigate(null);
-    const nav = document.querySelector("nav")!;
-    nav.addEventListener("click", leave);
-    return () => nav.removeEventListener("click", leave);
-  }, []);
-  async function prepare(ids = pool, owner = session) {
+  async function prepare(signal: AbortSignal, ids = pool, owner = session) {
     navigate("pool");
-    const current = await available(ids);
+    const current = await readWhileActive(signal, () => available(ids));
     const failures: string[] = [];
     let count = 0;
     for (const j of current) {
       if ((drafts[j.id] ?? j.body)?.trim()) continue;
+      signal.throwIfAborted();
       status("正在撰写 · " + j.title);
       try {
-        const body = await call("ai", {
-          id: j.id,
-          profile: localStorage.profile || "",
-        });
+        const body = await readWhileActive<string>(signal, () =>
+          call("ai", { id: j.id, profile: localStorage.profile || "" }),
+        );
+        signal.throwIfAborted();
         await persistDraft(j.id, body, owner);
         report((old) => ({ ...old, [j.id]: "" }));
         count++;
       } catch (e) {
+        signal.throwIfAborted();
         failures.push(j.id + " " + clip(toolError(String(e)), 300));
         report((old) => ({ ...old, [j.id]: String(e) }));
       }
@@ -230,6 +409,19 @@ export function Assistant() {
       新生成: count,
       状态: "请用户在候选页核对，尚未加入计划",
     };
+  }
+  function runAgent(action: (signal: AbortSignal) => Promise<void>) {
+    return run(async () => {
+      const controller = new AbortController();
+      setAgent(controller);
+      try {
+        await action(controller.signal);
+      } catch (error) {
+        if (!controller.signal.aborted || error !== controller.signal.reason) throw error;
+      } finally {
+        setAgent(null);
+      }
+    });
   }
   async function run(action: () => Promise<void>) {
     if (busy) return;
@@ -248,7 +440,11 @@ export function Assistant() {
     const lists = await call("session_jobs", { session: owner });
     const [current, result] = await Promise.all([
       available(lists.pool),
-      invoke(owner, "show_results", { result_set_id: key, include_ignored: ignored, activate: true }),
+      invoke(owner, "show_results", {
+        result_set_id: key,
+        include_ignored: ignored,
+        activate: true,
+      }),
     ]);
     setPool(lists.pool);
     setPoolRows(current);
@@ -258,8 +454,9 @@ export function Assistant() {
     window.dispatchEvent(new Event("inbox-refresh"));
     return lists.pool as number[];
   }
-  async function displayPlan(owner: string, args: any) {
+  async function displayPlan(owner: string, args: any, signal?: AbortSignal) {
     const data = await invoke(owner, "get_plan", args);
+    signal?.throwIfAborted();
     setPlan(data);
     navigate("plan");
     const start = ((args.page || 1) - 1) * 10;
@@ -272,12 +469,15 @@ export function Assistant() {
     args: any,
     userText: string,
     recordConfirm?: ConfirmTrace,
+    signal?: AbortSignal,
   ) {
     await writes.current;
+    signal?.throwIfAborted();
     const request = crypto.randomUUID();
     if (name === "enrich_jobs")
       args = { ...args, target: { job_ids: args.items.map((e: any) => e.id) } };
     const preview = await invoke(owner, name, args, { request });
+    signal?.throwIfAborted();
     const count = preview.changed;
     if (!count) {
       setHint("无需修改");
@@ -293,18 +493,20 @@ export function Assistant() {
     if (needsConfirmation(userText, name, args, preview)) {
       status("等待确认 · " + count + " 个岗位");
       const ask = () =>
-        panelOpen.current ? confirmChange.ask(name, args, preview) : Promise.resolve(false);
+        panelOpen.current && !signal?.aborted ? confirmChange.ask(name, args, preview) : Promise.resolve(false);
       if (!(await (recordConfirm ? recordConfirm(request, count, ask) : ask())))
         return { 状态: "已取消", changed: 0 };
       status("正在保存…");
     }
+    signal?.throwIfAborted();
     const result = await invoke(owner, name, args, {
       request,
       commit: true,
       expected: preview.expected,
       operation: preview.operation,
     });
-    const text = labels[name === "mark_jobs" ? args.status : name] + " · " + result.changed + " 个岗位";
+    const text =
+      labels[name === "mark_jobs" ? args.status : name] + " · " + result.changed + " 个岗位";
     setNotice(name === "undo_last_operation" ? "" : text);
     setHint("");
     setInsight("");
@@ -336,7 +538,9 @@ export function Assistant() {
     const history: ModelMessage[] = [...messages, { role: "user", content: input.trim() }];
     const turn = history.length - 1;
     const id = session || crypto.randomUUID();
-    const title = Array.from(String(history[0].content)).slice(0, 28).join("");
+    const title =
+      sessions.find((s) => s.id === id)?.title ||
+      Array.from(String(history[0].content)).slice(0, 28).join("");
     let view = page;
     let currentMode = mode;
     let key = handle,
@@ -364,12 +568,14 @@ export function Assistant() {
       setSessions((prev) => [{ id, title }, ...prev.filter((s) => s.id !== id)]);
     };
     async function trace<T extends Record<string, any>>(
+      signal: AbortSignal,
       name: string,
       args: unknown,
       callId: string,
       cached: boolean,
       execute: () => Promise<T>,
     ) {
+      if (signal.aborted) return { 状态: "已取消" };
       const end = await log.begin("tool", name, args, callId, cached);
       const started = performance.now();
       const entry = { name, input: args, callId, cached };
@@ -385,8 +591,15 @@ export function Assistant() {
       }
       let output: T;
       try {
+        signal.throwIfAborted();
         output = await execute();
       } catch (e) {
+        if (signal.aborted && e === signal.reason) {
+          const cancelled = { 状态: "已取消" };
+          finish({ status: "cancelled", output: cancelled });
+          await end("cancelled", cancelled);
+          return cancelled;
+        }
         const error = String(e) || "工具执行失败";
         const failure = { 状态: "失败", 错误: toolError(error) };
         finish({ error, status: "error" });
@@ -407,34 +620,40 @@ export function Assistant() {
     }
     setMessages(history);
     type("");
-    run(async () => {
+    runAgent(async (signal) => {
       await save(history);
       const finishRun = await log.begin("run", "assistant", history[turn].content);
       let answer = "";
       try {
         await drive();
       } catch (e) {
+        if (signal.aborted && (e === signal.reason || (e instanceof Error && e.name === "AbortError"))) {
+          await finishRun("cancelled", answer);
+          return;
+        }
         await finishRun("error", answer, String(e));
         throw e;
       }
-      await finishRun("ok", answer);
+      await finishRun(signal.aborted ? "cancelled" : "ok", answer);
       async function drive() {
         await writes.current;
-        const stats = await invoke(id, "context");
+        const stats = await readWhileActive<{ total: number }>(signal, () => invoke(id, "context"));
+        signal.throwIfAborted();
         const context = {
           today: localDate(),
           stats: JSON.stringify(stats),
           current_view: JSON.stringify({
             mode:
-              page === "plan" ? "plan_review" : page === "pool" ? "apply_queue" : page ? mode : "inbox",
+              page === "plan"
+                ? "plan_review"
+                : page === "pool"
+                  ? "apply_queue"
+                  : page
+                    ? mode
+                    : "inbox",
             result_set_id: page === "results" ? handle : page === "pool" ? "pool" : null,
             plan_id: page === "plan" ? planId : undefined,
-            count:
-              page === "plan"
-                ? plan?.rows.length
-                : page
-                  ? visible.length
-                  : Number(document.getElementById("view-count")?.textContent || 0),
+            count: page === "plan" ? plan?.rows.length : page ? visible.length : stats.total,
             candidates: candidates.length,
           }),
           preferences: localStorage.getItem(preferenceKey)?.trim() || "未设置",
@@ -462,6 +681,7 @@ export function Assistant() {
           navigate((view = "results"));
         }
         async function execute(name: ToolName, args: any, callId: string): Promise<any> {
+          signal.throwIfAborted();
           if (stopped || !panelOpen.current) throw Error("本轮操作已停止");
           if (
             name === "discover_jobs" ||
@@ -476,7 +696,8 @@ export function Assistant() {
               const signature = JSON.stringify(args);
               if (discovery && discovery !== signature) throw Error("每轮只能采集一批岗位");
               discovery = signature;
-              batch = await call("discover_jobs", args);
+              batch = await readWhileActive<number[]>(signal, () => call("discover_jobs", args));
+              signal.throwIfAborted();
               query.scope_ids = batch;
               query.filters = { status: ["new", "draft", "candidate", "planned"] };
             } else if (previous && !query.result_set_id && !searched)
@@ -489,12 +710,14 @@ export function Assistant() {
               query.filters = { ...query.filters, status: ["new", "draft", "candidate"] };
             if (name === "aggregate_jobs") {
               const data = await invoke(id, name, query);
+              signal.throwIfAborted();
               if (!view) navigate((view = "results"));
               setInsight("");
               setAggregate({ ...data, page: args.page ?? 1 });
               return data;
             }
             const data = await invoke(id, name === "classify_jobs" ? name : "search_jobs", query);
+            signal.throwIfAborted();
             searched = true;
             ignored = !!query.filters?.status?.includes("ignored");
             setIgnored(ignored);
@@ -533,7 +756,7 @@ export function Assistant() {
           }
           if (name === "show_results") {
             if (args.mode === "plan_review") {
-              const data = await displayPlan(id, { plan_id: args.plan_id });
+              const data = await displayPlan(id, { plan_id: args.plan_id }, signal);
               view = "plan";
               planId = data.plan_id;
               setHint(args.highlight_reason || "");
@@ -541,6 +764,7 @@ export function Assistant() {
             }
             if (args.mode === "apply_queue") {
               const rows = await available(currentPool);
+              signal.throwIfAborted();
               setPoolRows(rows);
               navigate((view = "pool"));
               setHint(args.highlight_reason || "");
@@ -553,6 +777,7 @@ export function Assistant() {
               activate: true,
               include_ignored: ignored,
             });
+            signal.throwIfAborted();
             present(data, args.mode);
             setHint(args.highlight_reason || "");
             return { mode: args.mode, total: data.total, result_set_id: key };
@@ -569,6 +794,7 @@ export function Assistant() {
                 }),
               ),
             );
+            signal.throwIfAborted();
             ids.forEach((n) => seenDetails.add(n));
             if (!view) navigate((view = "results"));
             setAggregate(null);
@@ -590,16 +816,20 @@ export function Assistant() {
             return { items };
           }
           if (name === "get_plan") {
-            const data = await displayPlan(id, args);
+            const data = await displayPlan(id, args, signal);
             view = "plan";
             planId = data.plan_id;
             return data;
           }
           if (name === "run_readonly_sql" || name === "explore_jobs") {
-            const data =
-              name === "explore_jobs"
-                ? await call(name, { ...args, session: id })
-                : await invoke(id, name, args);
+            const data = await readWhileActive<{
+              columns: string[];
+              items: unknown[][];
+              total: number;
+              more: boolean;
+            }>(signal, () =>
+              name === "explore_jobs" ? call(name, { ...args, session: id }) : invoke(id, name, args),
+            );
             if (!view) navigate((view = "results"));
             setAggregate(null);
             setInsight(
@@ -621,19 +851,20 @@ export function Assistant() {
             if (!/文案|招呼|起草/.test(input) || /不想|不要|无需|先不|不用|取消/.test(input))
               throw Error("请明确要求为候选起草文案");
             view = "pool";
-            return prepare(currentPool, id);
+            return prepare(signal, currentPool, id);
           }
           if (name === "enrich_jobs" && args.items.some((e: any) => !seenDetails.has(e.id)))
             throw Error("请先使用 get_job 核对本轮要提取的岗位");
           if (name === "mark_jobs" && args.status === "ignored" && !ignore)
             throw Error("用户没有要求忽略，请只展示岗位");
-          const receipt = await modify(id, name, args, input, log.confirmation(name, callId));
+          const receipt = await modify(id, name, args, input, log.confirmation(name, callId), signal);
           if (receipt.状态 === "已取消") {
             stopped = true;
             return receipt;
           }
-          if (receipt.changed) {
+          if (receipt.changed && !signal.aborted) {
             currentPool = await refresh(id, key, ignored);
+            if (signal.aborted) return receipt;
             if (name === "create_apply_plan" || name === "update_plan_item") {
               const data = await displayPlan(id, { plan_id: receipt.plan_id ?? planId });
               view = "plan";
@@ -644,7 +875,8 @@ export function Assistant() {
                 planId = undefined;
                 navigate((view = "pool"));
               } else await displayPlan(id, { plan_id: planId });
-            } else if (name === "mark_jobs" && args.status === "candidate") navigate((view = "pool"));
+            } else if (name === "mark_jobs" && args.status === "candidate")
+              navigate((view = "pool"));
           }
           return receipt;
         }
@@ -664,7 +896,14 @@ export function Assistant() {
                     name === "discover_jobs" || name === "application_plan" || "dry_run" in args;
                   const hit = once ? cached.get(cacheKey) : undefined;
                   const out = chain.then(() =>
-                    trace(name, args, toolCallId, !!hit, () => hit ?? execute(name, args, toolCallId)),
+                    trace(
+                      signal,
+                      name,
+                      args,
+                      toolCallId,
+                      !!hit,
+                      () => hit ?? execute(name, args, toolCallId),
+                    ),
                   );
                   chain = out.then(
                     () => undefined,
@@ -681,6 +920,7 @@ export function Assistant() {
         );
         const result = streamText({
           model: modelFor(contextIds),
+          abortSignal: signal,
           tools,
           messages: modelHistory(history, traces, definitions),
           system: renderPrompt(readPrompt(), context) + rules,
@@ -694,9 +934,39 @@ export function Assistant() {
           },
         });
 
+        // Reasoning is display-only. Keep it out of saved messages and tool history.
+        const parts: ReasoningPart[] = [];
+        const activeParts = new Map<string, number>();
+        function closePart(id: string, interrupted = false) {
+          const index = activeParts.get(id);
+          if (index === undefined) return;
+          activeParts.delete(id);
+          parts[index] = { ...parts[index], streaming: false, interrupted };
+          publishParts();
+        }
+        function publishParts() {
+          const updated = parts.slice();
+          setReasoning((previous) => ({ ...previous, [turn]: updated }));
+        }
+        setReplyIndex(history.length);
         try {
           for await (const event of result.fullStream) {
+            if (signal.aborted) break;
             if (event.type === "error") throw event.error;
+            if (event.type === "reasoning-delta" && event.text) {
+              let index = activeParts.get(event.id);
+              if (index === undefined) {
+                index = parts.length;
+                activeParts.set(event.id, index);
+                parts.push({ afterCalls: snapshot[turn]?.length ?? 0, text: "", streaming: true });
+              }
+              parts[index] = { ...parts[index], text: parts[index].text + event.text };
+              publishParts();
+            }
+            if (event.type === "reasoning-end") closePart(event.id);
+            if (event.type === "finish-step") {
+              for (const id of activeParts.keys()) closePart(id);
+            }
             // Invalid calls are rejected by the SDK before our execute callback runs.
             if (event.type === "tool-error") {
               if (!event.dynamic) throw event.error;
@@ -718,8 +988,10 @@ export function Assistant() {
             throw Error("模型返回了文本形式的工具调用，未执行该调用");
           }
 
-          if (!answer) answer = "请查看中间页的处理结果。";
+          if (!answer && !signal.aborted) answer = "请查看本次处理结果。";
         } finally {
+          setReplyIndex(null);
+          for (const id of activeParts.keys()) closePart(id, true);
           stopped = true;
           confirmChange.cancel();
           await chain;
@@ -755,466 +1027,696 @@ export function Assistant() {
       select(selected.filter((id) => !done.includes(id)));
       if (done.length === candidates.length) {
         navigate(null);
-        document.getElementById("outbox")?.click();
-      } else warn("已加入待投递 " + done.length + " 条，失败 " + (chosen.length - done.length) + " 条");
+        expand(false);
+        outbox();
+      } else
+        warn("已加入待投递 " + done.length + " 条，失败 " + (chosen.length - done.length) + " 条");
     });
   }
-  if (!open)
-    return createPortal(
-      <Button
-        variant="outline"
-        id="chat-trigger"
-        title="展开求职助手"
-        onClick={() => {
-          panelOpen.current = true;
-          toggle(true);
-        }}
-      >
-        <Sparkles size={17} />
-        求职助手
-      </Button>,
-      document.getElementById("assistant-toggle")!,
-    );
+
+  const split = !!(details && page && open);
+  const [stacked, setStacked] = React.useState(
+    () => window.matchMedia("(max-width: 599px)").matches,
+  );
+  React.useEffect(() => {
+    const media = window.matchMedia("(max-width: 599px)");
+    const update = () => setStacked(media.matches);
+    media.addEventListener("change", update);
+    return () => media.removeEventListener("change", update);
+  }, []);
+  const matches = sessions.filter((s) =>
+    s.title.toLowerCase().includes(search.trim().toLowerCase()),
+  );
+  function newChat() {
+    filter("");
+    run(() => switchSession(""));
+  }
+  const historyList = (
+    <>
+      <InputGroup className="mb-1 shrink-0 rounded-full">
+        <InputGroupInput
+          type="search"
+          aria-label="搜索历史会话"
+          placeholder="搜索"
+          value={search}
+          onChange={(e) => filter(e.target.value)}
+        />
+        <InputGroupAddon>
+          <Search />
+        </InputGroupAddon>
+      </InputGroup>
+      <div className="flex items-center justify-between pl-3 pr-1 text-muted-foreground" data-tauri-drag-region>
+        <h2 className="text-sm font-medium">历史会话</h2>
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <Button
+              variant="ghost"
+              size="icon-sm"
+              aria-label="新建会话"
+              disabled={!!busy}
+              onClick={newChat}
+            >
+              <Plus />
+            </Button>
+          </TooltipTrigger>
+          <TooltipContent>新建会话</TooltipContent>
+        </Tooltip>
+      </div>
+      <ScrollArea className="min-h-0 flex-1">
+        <div className="flex flex-col gap-px">
+          {!session && !search && (
+            <Button variant="secondary" size="lg" className="justify-start rounded-xl px-3" onClick={newChat}>
+              新会话
+            </Button>
+          )}
+          {matches.map((s) => (
+            <SessionRow
+              key={s.id}
+              session={s}
+              active={s.id === session}
+              disabled={!!busy}
+              onSelect={() => run(() => switchSession(s.id))}
+              onRename={(title) => {
+                localStorage.setItem(sessionTitleKey(s.id), title);
+                setSessions((prev) =>
+                  prev.map((item) => (item.id === s.id ? { ...item, title } : item)),
+                );
+              }}
+              onDelete={() =>
+                run(async () => {
+                  await writes.current;
+                  await call("session_delete", { session: s.id });
+                  const rest = sessions.filter((item) => item.id !== s.id);
+                  setSessions(rest);
+                  localStorage.removeItem(sessionTitleKey(s.id));
+                  localStorage.removeItem(reactionKey(s.id));
+                  if (s.id === session) {
+                    try {
+                      await switchSession(rest[0]?.id || "");
+                    } catch (e) {
+                      await switchSession("");
+                      throw e;
+                    }
+                  }
+                })
+              }
+            />
+          ))}
+          {!matches.length && search && (
+            <Empty>
+              <EmptyHeader>
+                <EmptyTitle>没有匹配的会话</EmptyTitle>
+              </EmptyHeader>
+            </Empty>
+          )}
+        </div>
+      </ScrollArea>
+    </>
+  );
   return (
     <>
       {confirmChange.dialog}
       <aside
-        className="chat-panel fixed inset-y-0 right-0 flex flex-col border-l bg-background pt-10 text-sm text-foreground"
-        aria-label="求职助手"
+        className={cn(
+          "hidden w-44 shrink-0 flex-col gap-1 border-r bg-sidebar px-2 py-3 md:w-56 lg:w-64",
+          split ? "min-[1100px]:flex" : "min-[600px]:flex",
+        )}
+        aria-label="历史会话"
+        data-tauri-drag-region
       >
-        <div className="flex items-center gap-1 px-4 pb-3">
-          <Sparkles size={17} />
-          <strong className="flex-1 pl-1 font-semibold">求职助手</strong>
-          <AgentSettings count={candidates.length} />
-          <Button
-            variant="ghost"
-            size="icon-sm"
-            title="新建会话"
-            disabled={!!busy}
-            onClick={() => run(() => switchSession(""))}
-          >
-            <Plus size={16} />
-          </Button>
-          <Button
-            variant="ghost"
-            size="icon-sm"
-            title="删除当前会话"
-            disabled={!!busy || !session}
-            onClick={() => {
-              if (confirm("删除当前会话、候选、计划和撤销记录？全局岗位标记和备注将保留。"))
-                run(async () => {
-                  await call("session_delete", { session });
-                  const rest = sessions.filter((s) => s.id !== session);
-                  setSessions(rest);
-                  await switchSession(rest[0]?.id || "");
-                });
-            }}
-          >
-            <Trash2 size={16} />
-          </Button>
-          <Button
-            variant="ghost"
-            size="icon-sm"
-            title="收起助手"
-            onClick={() => {
-              panelOpen.current = false;
-              navigate(null);
-              toggle(false);
-            }}
-          >
-            <PanelRightClose size={17} />
-          </Button>
-        </div>
-        <select
-          aria-label="切换会话"
-          className="mx-4 mb-3 h-8 shrink-0 rounded-md border bg-background px-2 text-sm text-foreground"
-          disabled={!!busy}
-          value={session}
-          onChange={(e) => {
-            const id = e.target.value;
-            run(() => switchSession(id));
-          }}
-        >
-          <option value="">新会话</option>
-          {sessions.map((s, i) => (
-            <option key={s.id} value={s.id}>
-              {i + 1}. {s.title}
-            </option>
-          ))}
-        </select>
-        <div className="mx-4 flex h-9 items-center rounded-lg bg-muted p-[3px]">
-          {(["results", "pool", "plan"] as const).map((p) => (
-            <Button
-              key={p}
-              size="sm"
-              variant="ghost"
-              className="h-full flex-1 rounded-md text-muted-foreground aria-pressed:bg-background aria-pressed:text-foreground aria-pressed:shadow-xs"
-              aria-pressed={page === p}
-              disabled={!!busy}
-              onClick={() =>
-                p === "plan"
-                  ? run(async () => {
-                      await displayPlan(session, {});
-                    })
-                  : navigate(p)
-              }
-            >
-              {p === "plan"
-                ? "投递计划"
-                : p === "pool"
-                  ? "候选 · " + candidates.length
-                  : "搜索结果 · " + jobs.length}
-            </Button>
-          ))}
-        </div>
-        <Conversation key={session} className="chat-log min-h-0">
-          <ConversationContent>
-            {messages.map((m, i) => (
-              <React.Fragment key={i}>
-                <Message key={i} from={m.role === "user" ? "user" : "assistant"}>
-                  <MessageContent className="chat-text break-words leading-relaxed">
-                    <MessageResponse
-                      isAnimating={!!busy && i === messages.length - 1 && m.role === "assistant"}
-                    >
-                      {String(m.content)}
-                    </MessageResponse>
-                  </MessageContent>
-                </Message>
-                {traces[i] && <Trace calls={traces[i]} />}
-              </React.Fragment>
-            ))}
-          </ConversationContent>
-        </Conversation>
-        {notice && (
-          <div className="flex items-center justify-between px-4 text-xs" role="status">
-            {notice}
-            <Button
-              disabled={!!busy}
-              size="sm"
-              variant="ghost"
-              onClick={() => manual("undo_last_operation", {})}
-            >
-              撤销
-            </Button>
-          </div>
-        )}
-        {error && (
-          <div className="max-h-24 overflow-auto break-words px-4" role="alert">
-            {error}
-          </div>
-        )}
-        {busy && (
-          <span className="px-4 text-muted-foreground" role="status">
-            {busy}
-          </span>
-        )}
-        <form
-          className="m-4 flex items-end gap-2 rounded-xl border border-input bg-background p-1.5 shadow-xs focus-within:border-ring focus-within:ring-2 focus-within:ring-ring/50"
-          onSubmit={(e) => {
-            e.preventDefault();
-            send();
-          }}
-        >
-          <Textarea
-            rows={1}
-            ref={composer}
-            className="max-h-40 min-h-8 min-w-0 flex-1 resize-none border-0 px-2 py-1.5 text-sm leading-5 shadow-none focus-visible:ring-0"
-            aria-label="消息"
-            placeholder="输入消息…"
-            value={input}
-            onChange={(e) => type(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
-                e.preventDefault();
-                if (!busy) send();
-              }
-            }}
-          />
-          <Button
-            className="rounded-full"
-            size="icon-sm"
-            title="发送消息"
-            type="submit"
-            disabled={!!busy || !input.trim()}
-          >
-            <ArrowUp size={17} />
-          </Button>
-        </form>
+        {historyList}
       </aside>
-      {page &&
-        createPortal(
-          <section className="agent-page">
-            <div className="chat-bar">
-              <strong>
-                {page === "plan"
-                  ? "投递计划"
-                  : page === "pool"
-                    ? "候选岗位"
-                    : mode === "triage"
-                      ? "筛选岗位"
-                      : "搜索结果"}{" "}
-                · {page === "plan" ? plan?.rows.length : visible.length}
-              </strong>
-              {page === "results" ? (
-                <>
-                  <Button
-                    disabled={!!busy}
-                    variant="outline"
-                    onClick={() => {
-                      select([]);
-                      setMode(mode === "browse" ? "triage" : "browse");
-                    }}
-                  >
-                    {mode === "browse" ? "筛选" : "浏览"}
-                  </Button>
-                  {mode === "triage" && (
-                    <>
-                      <Button
-                        disabled={!!busy || !selected.length}
-                        variant="ghost"
-                        onClick={() => select([])}
-                      >
-                        跳过
-                      </Button>
-                      <Button
-                        disabled={!!busy || !selected.length}
-                        variant="outline"
-                        onClick={() => mark("ignored")}
-                      >
-                        忽略
-                      </Button>
-                      <Button disabled={!!busy || !selected.length} onClick={() => mark("candidate")}>
-                        加入候选
-                      </Button>
-                    </>
-                  )}
-                </>
-              ) : page === "pool" ? (
-                <>
-                  <span>已选 {chosen.length}</span>
-                  <Button
-                    variant="ghost"
-                    disabled={!!busy || !chosen.length}
-                    onClick={() => mark("new")}
-                  >
-                    移出候选
-                  </Button>
-                  <Button
-                    variant="outline"
-                    disabled={!!busy || !chosen.length}
-                    onClick={() => mark("applied")}
-                  >
-                    标记已投
-                  </Button>
-                  <Button
-                    variant="outline"
-                    disabled={!!busy || !chosen.length}
-                    onClick={() =>
-                      run(async () => {
-                        await prepare(selected);
-                      })
-                    }
-                  >
-                    补写文案
-                  </Button>
-                  <Button disabled={!!busy || !chosen.length} onClick={queue}>
-                    加入待投递（仅文字）
-                  </Button>
-                </>
-              ) : null}
-              <Button variant="ghost" size="icon-sm" title="返回收件箱" onClick={() => navigate(null)}>
-                <X size={17} />
+      <Dialog open={historyOpen} onOpenChange={historyToggle}>
+        <DialogContent className="flex h-[70vh] flex-col gap-1 pt-12">
+          <DialogHeader className="sr-only">
+            <DialogTitle>历史会话</DialogTitle>
+            <DialogDescription className="sr-only">切换会话</DialogDescription>
+          </DialogHeader>
+          {historyList}
+        </DialogContent>
+      </Dialog>
+      <ResizablePanelGroup
+        orientation={stacked ? "vertical" : "horizontal"}
+        className="min-w-0 flex-1"
+      >
+        <ResizablePanel id="conversation" minSize="40%">
+          <main className="chat-panel relative flex h-full min-w-0 flex-col bg-workspace [container-type:size]" aria-label="求职助手">
+            <header
+              ref={measureHeader}
+              data-notification-anchor
+              className="pointer-events-none relative z-10 grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-start gap-2 p-3 [&>*]:pointer-events-auto"
+              data-tauri-drag-region
+            >
+              <Button
+                className={split ? "min-[1100px]:invisible" : "min-[600px]:invisible"}
+                aria-label="历史会话"
+                size="icon"
+                variant="ghost"
+                onClick={() => historyToggle(true)}
+              >
+                <History />
               </Button>
-            </div>
-            {aggregate && (
-              <div className="max-h-56 shrink-0 overflow-auto rounded-md border p-3 text-sm">
-                <div className="mb-2 flex items-center gap-2">
-                  <strong>
-                    {
-                      (
+              <div className="flex flex-col items-center" data-tauri-drag-region>
+                <Avatar
+                  aria-busy={open && !!agent}
+                  className="agent-avatar z-10 size-14 overflow-hidden"
+                >
+                  <AvatarImage alt="" src="agent.png" className="scale-125 rounded-none" />
+                  <AvatarFallback>A</AvatarFallback>
+                </Avatar>
+                <span className="relative -mt-1 rounded-full bg-secondary px-3 py-1 text-xs font-medium text-secondary-foreground">Applyst</span>
+              </div>
+              <div className="justify-self-end">
+                <AgentSettings count={candidates.length} />
+              </div>
+            </header>
+            {messages.length > 0 && (
+              <MessageScrollerProvider key={session} autoScroll defaultScrollPosition="end">
+                <MessageScroller className="chat-edges absolute inset-x-0 top-0 bottom-(--chat-input) isolate h-auto">
+                  <MessageScrollerViewport role="log" className="scroll-fade-none scroll-pt-(--chat-header) scroll-pb-(--chat-tools)">
+                    <MessageScrollerContent className="mx-auto w-full max-w-3xl gap-2 px-5 pt-(--chat-header) pb-(--chat-tools)">
+                      {displayMessages.map((m, i) => {
+                        const user = m.role === "user";
+                        const hasTrace = !!(traces[i]?.length || reasoning[i]?.length);
+                        return (
+                          <MessageScrollerItem
+                            key={i}
+                            messageId={String(i)}
+                            className={cn(
+                              "flex flex-col gap-2 first:mt-auto",
+                              i > 0 && !(traces[i - 1]?.length || reasoning[i - 1]?.length) && "mt-4",
+                            )}
+                          >
+                            <ChatMessage
+                              text={String(m.content)}
+                              user={user}
+                              reaction={user ? undefined : reactions[i]}
+                              onReact={(emoji) => toggleReaction(i, emoji)}
+                              streaming={i === replyIndex}
+                            />
+                            {hasTrace ? (
+                              <Trace calls={traces[i]} reasoning={reasoning[i]} />
+                            ) : null}
+                          </MessageScrollerItem>
+                        );
+                      })}
+                    </MessageScrollerContent>
+                  </MessageScrollerViewport>
+                  {chatToolbar && createPortal(
+                    <LatestMessagesButton total={displayMessages.length} />,
+                    chatToolbar,
+                  )}
+                </MessageScroller>
+              </MessageScrollerProvider>
+            )}
+            <div
+              ref={measureComposer}
+              className="pointer-events-none relative z-10 mx-auto mt-auto flex w-full max-w-3xl flex-col gap-3 px-4 pt-4 [&>*]:pointer-events-auto"
+            >
+              {notice && (
+                <Alert>
+                  <AlertDescription>{notice}</AlertDescription>
+                  <AlertAction>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      disabled={!!busy}
+                      onClick={() => manual("undo_last_operation", {})}
+                    >
+                      撤销
+                    </Button>
+                  </AlertAction>
+                </Alert>
+              )}
+              {error && (
+                <Alert variant="destructive">
+                  <AlertDescription className="max-h-24 overflow-auto break-all">
+                    {error}
+                  </AlertDescription>
+                </Alert>
+              )}
+              {session && (
+                <div
+                  ref={setChatToolbar}
+                  className="pointer-events-none! grid h-8 grid-cols-[minmax(max-content,1fr)_auto_1fr] items-center gap-2 [&>*]:pointer-events-auto"
+                >
+                  <ButtonGroup aria-label="会话岗位">
+                    {(
+                      [
                         {
-                          company: "公司",
-                          location: "地点",
-                          salary: "月薪下限",
-                          experience: "经验",
-                          status: "状态",
-                          tags: "标签",
-                          seniority: "资历",
-                          total: "合计",
-                        } as Record<string, string>
-                      )[aggregate.group_by]
-                    }
-                    分布 · {aggregate.total} 个岗位
-                  </strong>
-                  <span>
-                    第 {aggregate.page} 页 {aggregate.more ? " · 还有更多" : ""}
-                  </span>
-                  <Button
-                    size="icon-sm"
-                    variant="ghost"
-                    title="关闭统计"
-                    onClick={() => setAggregate(null)}
-                  >
-                    <X size={15} />
-                  </Button>
-                </div>
-                {aggregate.groups.map(({ key, count }, i) => (
-                  <div key={i} className="flex items-center gap-3 py-1">
-                    <span className="w-1/3 truncate" title={key}>
-                      {aggregate.group_by === "status" ? phase(key) : key}
-                    </span>
-                    <div className="flex-1 rounded bg-muted">
-                      <div
-                        className="h-2 rounded bg-primary"
-                        style={{ width: (100 * count) / Math.max(aggregate.total, 1) + "%" }}
-                      />
-                    </div>
-                    <span className="w-12 text-right">{count}</span>
-                  </div>
-                ))}
-                {aggregate.group_by === "tags" && (
-                  <small>每个标签按岗位去重，一个岗位可以有多个标签。</small>
-                )}
-              </div>
-            )}
-            {hint && <div className="text-sm text-muted-foreground">{hint}</div>}
-            {insight && (
-              <div className="max-h-40 overflow-auto whitespace-pre-wrap break-words rounded-md bg-muted p-3 text-sm">
-                {insight}
-              </div>
-            )}
-            {page === "plan" ? (
-              plan && (
-                <PlanTable
-                  plan={plan}
-                  busy={!!busy}
-                  update={(args) => manual("update_plan_item", args)}
-                />
-              )
-            ) : (
-              <div className={page === "pool" ? "list-card candidate-list" : "agent-scroll"}>
-                <Table aria-label={page === "pool" ? "候选岗位" : "搜索结果"}>
-                  <TableHeader>
-                    <TableRow>
-                      {!readOnlyResults && (
-                        <TableHead>
-                          <input
-                            type="checkbox"
-                            aria-label="全选"
-                            disabled={!!busy || !selectable.length}
-                            checked={
-                              !!selectable.length && selectable.every((j) => checkedIds.has(j.id))
-                            }
-                            ref={(node) => {
-                              if (node)
-                                node.indeterminate =
-                                  !node.checked && selectable.some((j) => checkedIds.has(j.id));
-                            }}
-                            onChange={(e) => select(e.target.checked ? selectable.map((j) => j.id) : [])}
-                          />
-                        </TableHead>
-                      )}
-                      <TableHead>{page === "pool" ? "标题" : "岗位 / 公司"}</TableHead>
-                      <TableHead>{page === "pool" ? "薪资" : "城市 / 薪资"}</TableHead>
-                      <TableHead>{page === "pool" ? "打招呼用语" : "经验"}</TableHead>
-                    </TableRow>
-                  </TableHeader>
-                  <TableBody>
-                    {!visible.length && !aggregate && !insight && (
-                      <TableRow>
-                        <TableCell colSpan={readOnlyResults ? 3 : 4}>
-                          {page === "pool" ? "暂无候选岗位" : "暂无匹配岗位，可调整搜索条件"}
-                        </TableCell>
-                      </TableRow>
-                    )}
-                    {visible.map((j) => {
-                      const locked = !selectableSet.has(j.id);
-                      const checked = checkedIds.has(j.id);
-                      return (
-                        <TableRow key={j.id} data-state={checked ? "selected" : undefined}>
-                          {!readOnlyResults && (
-                            <TableCell>
-                              <input
-                                type="checkbox"
-                                id={"pick-" + j.id}
-                                aria-label={j.title}
-                                checked={checked}
-                                disabled={!!busy || locked}
-                                onChange={(e) =>
-                                  select(
-                                    e.target.checked
-                                      ? [...selected, j.id]
-                                      : selected.filter((id) => id !== j.id),
-                                  )
+                          key: "results",
+                          label: "搜索结果",
+                          count: jobs.length,
+                          Icon: ListFilter,
+                        },
+                        {
+                          key: "pool",
+                          label: "候选",
+                          count: candidates.length,
+                          Icon: Bookmark,
+                        },
+                        {
+                          key: "plan",
+                          label: "排期",
+                          count: plan?.rows.length,
+                          Icon: CalendarDays,
+                        },
+                      ] as const
+                    ).map(({ key, label, count, Icon }) =>
+                      count === undefined ? null : (
+                        <Tooltip key={key}>
+                          <TooltipTrigger asChild>
+                            <Button
+                              type="button"
+                              size={key === "plan" ? "icon-sm" : "sm"}
+                              variant={split && page === key ? "secondary" : "outline"}
+                              aria-label={key === "plan" ? label : undefined}
+                              aria-expanded={split && page === key}
+                              disabled={!!busy}
+                              onClick={() => {
+                                if (split && page === key) {
+                                  expand(false);
+                                  return;
                                 }
-                              />
-                            </TableCell>
-                          )}
-                          <TableCell>
-                            <a
-                              href={"#job-" + j.id}
-                              className="candidate-title"
-                              title={j.title}
-                              onClick={(e) => {
-                                e.preventDefault();
-                                (window as any).openJob(j).catch((e: unknown) => warn(String(e)));
+                                if (key === "plan" && plan) {
+                                  run(async () => {
+                                    await displayPlan(session, { plan_id: plan.plan_id });
+                                    expand(true);
+                                  });
+                                } else {
+                                  if (page !== key) navigate(key);
+                                  expand(true);
+                                }
                               }}
                             >
-                              {j.title}
-                            </a>
-                            <br />
-                            <small>
-                              #{j.id} · {j.company} {phase(j.status)}{" "}
-                              {j.maybe_expired ? " · 可能失效" : ""}
-                            </small>
-                            {page === "pool" && (
-                              <Button
-                                size="sm"
-                                variant="ghost"
-                                onClick={() =>
-                                  call("open", { url: j.url }).catch((e: unknown) => warn(String(e)))
-                                }
-                              >
-                                打开链接
-                              </Button>
-                            )}
-                          </TableCell>
-                          <TableCell>
-                            {page === "results" && (
-                              <>
-                                {j.location}
-                                <br />
-                              </>
-                            )}
-                            {j.salary || "待补全"}
-                          </TableCell>
-                          <TableCell>
-                            {page === "pool" ? (
-                              <>
-                                <Textarea
-                                  rows={2}
-                                  placeholder="待填写"
-                                  disabled={!!busy}
-                                  aria-label={j.title + "打招呼用语"}
-                                  value={drafts[j.id] ?? j.body ?? ""}
-                                  onChange={(e) => persistDraft(j.id, e.target.value)}
-                                />
-                                {errors[j.id] && <small role="alert">{errors[j.id]}</small>}
-                              </>
-                            ) : (
-                              j.experience
-                            )}
+                              <Icon data-icon={key === "plan" ? undefined : "inline-start"} />
+                              {key !== "plan" && (
+                                <span className="tabular-nums @max-[370px]:sr-only">
+                                  {key === "results" ? "结果" : label}·{count}
+                                </span>
+                              )}
+                            </Button>
+                          </TooltipTrigger>
+                          <TooltipContent>
+                            {label} · {count}
+                          </TooltipContent>
+                        </Tooltip>
+                      ),
+                    )}
+                  </ButtonGroup>
+                </div>
+              )}
+              <form
+                ref={measureInput}
+                className="shrink-0 bg-workspace pb-4"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  if (!busy) send();
+                }}
+              >
+                <InputGroup
+                  className="chat-composer cursor-text gap-2 overflow-hidden p-[13px]"
+                  onClick={(e) => {
+                    if (!(e.target as HTMLElement).closest("button")) composer.current?.focus();
+                  }}
+                >
+                  <InputGroupAddon align="inline-start" className="ml-0! self-end p-0 text-foreground">
+                    <InputGroupButton
+                      size="icon-sm"
+                      aria-label="添加附件"
+                      disabled
+                      className="rounded-full disabled:opacity-100"
+                    >
+                      <Plus className="size-5" strokeWidth={1.75} />
+                    </InputGroupButton>
+                  </InputGroupAddon>
+                  <InputGroupTextarea
+                    ref={composer}
+                    rows={1}
+                    className="min-h-6 max-h-[clamp(1.5rem,100cqh_-_22rem,40cqh)] min-w-0 overflow-y-auto overscroll-contain p-0 text-[15px] leading-6 md:text-[15px]"
+                    aria-label="消息"
+                    value={input}
+                    onChange={(e) => type(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (
+                        e.key === "Enter" &&
+                        !e.shiftKey &&
+                        !e.nativeEvent.isComposing &&
+                        e.keyCode !== 229
+                      ) {
+                        e.preventDefault();
+                        if (!busy) e.currentTarget.form?.requestSubmit();
+                      }
+                    }}
+                  />
+                  <InputGroupAddon align="inline-end" className="mr-0! self-end gap-1 p-0 text-foreground">
+                    <InputGroupButton
+                      size="icon-sm"
+                      aria-label="语音输入"
+                      disabled
+                      className="rounded-full disabled:opacity-100"
+                    >
+                      <Mic className="size-5" strokeWidth={1.75} />
+                    </InputGroupButton>
+                    {agent ? (
+                      <Tooltip>
+                        <TooltipTrigger asChild>
+                          <InputGroupButton
+                            type="button"
+                            variant="default"
+                            size="icon-sm"
+                            className="rounded-full"
+                            aria-label="停止工作"
+                            onClick={stopAgent}
+                          >
+                            <Square className="size-3.5 fill-current" />
+                          </InputGroupButton>
+                        </TooltipTrigger>
+                        <TooltipContent>停止工作</TooltipContent>
+                      </Tooltip>
+                    ) : input.trim() && (
+                      <InputGroupButton
+                        className="rounded-full"
+                        aria-label="发送消息"
+                        type="submit"
+                        variant="default"
+                        size="icon-sm"
+                        disabled={!!busy}
+                      >
+                        <ArrowUp className="size-5" />
+                      </InputGroupButton>
+                    )}
+                  </InputGroupAddon>
+                </InputGroup>
+              </form>
+            </div>
+          </main>
+        </ResizablePanel>
+        {split && <ResizableHandle withHandle />}
+        {split && (
+          <ResizablePanel id="session-jobs" defaultSize="48%" minSize="35%">
+            <section
+              aria-label="会话岗位"
+              className="flex h-full min-w-0 flex-col gap-3 overflow-auto p-3"
+            >
+              <div className="flex items-center justify-between gap-2" data-tauri-drag-region>
+                <strong>
+                  {page === "plan"
+                    ? "投递计划"
+                    : page === "pool"
+                      ? "候选岗位"
+                      : mode === "triage"
+                        ? "筛选岗位"
+                        : "搜索结果"}{" "}
+                  · {page === "plan" ? plan?.rows.length : visible.length}
+                </strong>
+                <Button
+                  aria-label="关闭会话岗位"
+                  title="关闭会话岗位"
+                  size="icon-sm"
+                  variant="ghost"
+                  onClick={() => {
+                    expand(false);
+                    composer.current?.focus();
+                  }}
+                >
+                  <X />
+                </Button>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                {page === "results" ? (
+                  <>
+                    <Button
+                      disabled={!!busy}
+                      variant="outline"
+                      onClick={() => {
+                        select([]);
+                        setMode(mode === "browse" ? "triage" : "browse");
+                      }}
+                    >
+                      {mode === "browse" ? "筛选" : "浏览"}
+                    </Button>
+                    {mode === "triage" && (
+                      <>
+                        <Button
+                          disabled={!!busy || !selected.length}
+                          variant="ghost"
+                          onClick={() => select([])}
+                        >
+                          跳过
+                        </Button>
+                        <Button
+                          disabled={!!busy || !selected.length}
+                          variant="outline"
+                          onClick={() => mark("ignored")}
+                        >
+                          忽略
+                        </Button>
+                        <Button
+                          disabled={!!busy || !selected.length}
+                          onClick={() => mark("candidate")}
+                        >
+                          加入候选
+                        </Button>
+                      </>
+                    )}
+                  </>
+                ) : page === "pool" ? (
+                  <>
+                    <span>已选 {chosen.length}</span>
+                    <Button
+                      variant="ghost"
+                      disabled={!!busy || !chosen.length}
+                      onClick={() => mark("new")}
+                    >
+                      移出候选
+                    </Button>
+                    <Button
+                      variant="outline"
+                      disabled={!!busy || !chosen.length}
+                      onClick={() => mark("applied")}
+                    >
+                      标记已投
+                    </Button>
+                    <Button
+                      variant="outline"
+                      disabled={!!busy || !chosen.length}
+                      onClick={() =>
+                        runAgent(async (signal) => {
+                          await prepare(signal, selected);
+                        })
+                      }
+                    >
+                      补写文案
+                    </Button>
+                    <Button disabled={!!busy || !chosen.length} onClick={queue}>
+                      加入待投递（仅文字）
+                    </Button>
+                  </>
+                ) : null}
+              </div>
+              {aggregate && (
+                <div className="max-h-56 shrink-0 overflow-auto rounded-md border p-3 text-sm">
+                  <div className="mb-2 flex items-center gap-2">
+                    <strong>
+                      {
+                        (
+                          {
+                            company: "公司",
+                            location: "地点",
+                            salary: "月薪下限",
+                            experience: "经验",
+                            status: "状态",
+                            tags: "标签",
+                            seniority: "资历",
+                            total: "合计",
+                          } as Record<string, string>
+                        )[aggregate.group_by]
+                      }
+                      分布 · {aggregate.total} 个岗位
+                    </strong>
+                    <span>
+                      第 {aggregate.page} 页 {aggregate.more ? " · 还有更多" : ""}
+                    </span>
+                    <Button
+                      size="icon-sm"
+                      variant="ghost"
+                      title="关闭统计"
+                      onClick={() => setAggregate(null)}
+                    >
+                      <X size={15} />
+                    </Button>
+                  </div>
+                  {aggregate.groups.map(({ key, count }, i) => (
+                    <div key={i} className="flex items-center gap-3 py-1">
+                      <span className="w-1/3 truncate" title={key}>
+                        {aggregate.group_by === "status" ? phase(key) : key}
+                      </span>
+                      <Progress
+                        className="flex-1"
+                        value={(100 * count) / Math.max(aggregate.total, 1)}
+                      />
+                      <span className="w-12 text-right">{count}</span>
+                    </div>
+                  ))}
+                  {aggregate.group_by === "tags" && (
+                    <small>每个标签按岗位去重，一个岗位可以有多个标签。</small>
+                  )}
+                </div>
+              )}
+              {hint && <div className="text-sm text-muted-foreground">{hint}</div>}
+              {insight && (
+                <div className="max-h-40 overflow-auto whitespace-pre-wrap break-words rounded-md bg-muted p-3 text-sm">
+                  {insight}
+                </div>
+              )}
+              {page === "plan" ? (
+                plan && (
+                  <PlanTable
+                    plan={plan}
+                    busy={!!busy}
+                    update={(args) => manual("update_plan_item", args)}
+                  />
+                )
+              ) : (
+                <div className="@container min-h-0 overflow-auto">
+                  <Table
+                    className="@max-[460px]:block"
+                    aria-label={page === "pool" ? "候选岗位" : "搜索结果"}
+                  >
+                    <TableHeader
+                      className={cn("@max-[460px]:block", readOnlyResults && "@max-[460px]:hidden")}
+                    >
+                      <TableRow>
+                        {!readOnlyResults && (
+                          <TableHead>
+                            <Checkbox
+                              aria-label="全选"
+                              disabled={!!busy || !selectable.length}
+                              checked={
+                                selectable.length > 0 &&
+                                selectable.every((j) => checkedIds.has(j.id))
+                                  ? true
+                                  : selectable.some((j) => checkedIds.has(j.id))
+                                    ? "indeterminate"
+                                    : false
+                              }
+                              onCheckedChange={(v) => select(v ? selectable.map((j) => j.id) : [])}
+                            />
+                          </TableHead>
+                        )}
+                        <TableHead className="@max-[460px]:hidden">
+                          {page === "pool" ? "标题" : "岗位 / 公司"}
+                        </TableHead>
+                        <TableHead className="@max-[460px]:hidden">
+                          {page === "pool" ? "薪资" : "城市 / 薪资"}
+                        </TableHead>
+                        <TableHead className="@max-[460px]:hidden">
+                          {page === "pool" ? "打招呼用语" : "经验"}
+                        </TableHead>
+                      </TableRow>
+                    </TableHeader>
+                    <TableBody className="@max-[460px]:block">
+                      {!visible.length && !aggregate && !insight && (
+                        <TableRow>
+                          <TableCell colSpan={readOnlyResults ? 3 : 4}>
+                            {page === "pool" ? "暂无候选岗位" : "暂无匹配岗位，可调整搜索条件"}
                           </TableCell>
                         </TableRow>
-                      );
-                    })}
-                  </TableBody>
-                </Table>
-              </div>
-            )}
-          </section>,
-          document.querySelector("main")!,
+                      )}
+                      {visible.map((j) => {
+                        const locked = !selectableSet.has(j.id);
+                        const checked = checkedIds.has(j.id);
+                        return (
+                          <TableRow
+                            className="@max-[460px]:grid @max-[460px]:grid-cols-[auto_minmax(0,1fr)] @max-[460px]:items-center"
+                            key={j.id}
+                            data-state={checked ? "selected" : undefined}
+                          >
+                            {!readOnlyResults && (
+                              <TableCell>
+                                <Checkbox
+                                  id={"pick-" + j.id}
+                                  aria-label={j.title}
+                                  checked={checked}
+                                  disabled={!!busy || locked}
+                                  onCheckedChange={(v) =>
+                                    select(
+                                      v
+                                        ? [...selected, j.id]
+                                        : selected.filter((id) => id !== j.id),
+                                    )
+                                  }
+                                />
+                              </TableCell>
+                            )}
+                            <TableCell className="@max-[460px]:col-start-2 @max-[460px]:min-w-0 @max-[460px]:whitespace-normal @max-[460px]:break-words">
+                              <Button
+                                className="max-w-44 px-0 @max-[460px]:max-w-full"
+                                variant="link"
+                                title={j.title}
+                                onClick={() => inspect(j.id)}
+                              >
+                                <span className="truncate">{j.title}</span>
+                              </Button>
+                              <br />
+                              <small>
+                                #{j.id} · {j.company} {phase(j.status)}{" "}
+                                {j.maybe_expired ? " · 可能失效" : ""}
+                              </small>
+                              {page === "pool" && (
+                                <Button
+                                  size="icon-xs"
+                                  variant="ghost"
+                                  aria-label="打开原岗位"
+                                  title="打开原岗位"
+                                  onClick={() =>
+                                    call("open", { url: j.url }).catch((e: unknown) =>
+                                      warn(String(e)),
+                                    )
+                                  }
+                                >
+                                  <ExternalLink />
+                                </Button>
+                              )}
+                            </TableCell>
+                            <TableCell className="@max-[460px]:col-start-2 @max-[460px]:pt-0 @max-[460px]:whitespace-normal">
+                              {page === "results" && (
+                                <>
+                                  {j.location} <br className="@max-[460px]:hidden" />
+                                </>
+                              )}
+                              {j.salary || "待补全"}
+                            </TableCell>
+                            <TableCell className="@max-[460px]:col-start-2 @max-[460px]:pt-0 @max-[460px]:whitespace-normal">
+                              {page === "pool" ? (
+                                <>
+                                  <Textarea
+                                    rows={2}
+                                    className="min-w-40 max-h-32 @max-[460px]:min-w-0"
+                                    placeholder="待填写"
+                                    disabled={!!busy}
+                                    aria-label={j.title + "打招呼用语"}
+                                    value={drafts[j.id] ?? j.body ?? ""}
+                                    onChange={(e) => persistDraft(j.id, e.target.value)}
+                                  />
+                                  {errors[j.id] && <small role="alert">{errors[j.id]}</small>}
+                                </>
+                              ) : (
+                                j.experience
+                              )}
+                            </TableCell>
+                          </TableRow>
+                        );
+                      })}
+                    </TableBody>
+                  </Table>
+                </div>
+              )}
+            </section>
+          </ResizablePanel>
         )}
+      </ResizablePanelGroup>
     </>
   );
 }

@@ -1,0 +1,441 @@
+import { useState, useRef, useEffect } from "react";
+import { ExternalLink, X } from "lucide-react";
+import { toast } from "sonner";
+import {
+  Drawer,
+  DrawerContent,
+  DrawerHeader,
+  DrawerTitle,
+  DrawerDescription,
+  DrawerFooter,
+} from "@/components/ui/drawer";
+import {
+  Dialog,
+  DialogContent,
+  DialogHeader,
+  DialogTitle,
+  DialogDescription,
+} from "@/components/ui/dialog";
+import { Field, FieldLabel, FieldGroup } from "@/components/ui/field";
+import { Alert, AlertTitle, AlertDescription } from "@/components/ui/alert";
+import { Button } from "@/components/ui/button";
+import { Progress } from "@/components/ui/progress";
+import { Checkbox } from "@/components/ui/checkbox";
+import { Textarea } from "@/components/ui/textarea";
+import { Separator } from "@/components/ui/separator";
+import { Badge } from "@/components/ui/badge";
+import { Spinner } from "@/components/ui/spinner";
+import { call, native, refreshJobs } from "./desktop";
+import { phase } from "./agent-actions";
+import { Resume } from "./preferences";
+import { Confirm } from "./shared";
+
+export const salary = (s: string) => (s && !/[\ue000-\uf8ff]/.test(s) ? s : "待补全");
+type Detail = {
+  id: number;
+  title: string;
+  url: string;
+  company: string;
+  location: string;
+  experience: string;
+  salary: string;
+  description: string;
+  tags: string[];
+  status: string;
+  body: string;
+  confirmed: string;
+  result: string;
+  authorized: number;
+  task: number;
+  attachment: string;
+  ready: number;
+  browserSeen: string;
+  resumeSeen: string;
+  appSent: string;
+  contacted: number;
+};
+function missing(row: Detail) {
+  return (
+    !row.description?.trim() ||
+    !row.location?.trim() ||
+    !row.experience?.trim() ||
+    row.experience === "学历不限" ||
+    salary(row.salary?.trim()) === "待补全"
+  );
+}
+async function collect(id: number, stop = () => false) {
+  const p = { id, ticket: crypto.randomUUID() };
+  await call("prioritize_detail", p);
+  const end = Date.now() + 22000;
+  while (!stop() && Date.now() < end) {
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    const result = await call("detail_status", p);
+    if (result === "blocked") throw Error("补采已暂停，请查看扩展日志");
+    if (result) return;
+  }
+  await call("detail_cancel", p);
+  if (!stop()) throw Error("未收到补采回执，请检查扩展配对和登录状态");
+}
+export function Batch({ query, count }: { query: object; count: number }) {
+  const [open, show] = useState(false);
+  const [running, start] = useState(false);
+  const [message, set] = useState("");
+  const [progress, update] = useState(0);
+  const stop = useRef(false);
+  async function batch() {
+    show(true);
+    if (running) return;
+    start(true);
+    stop.current = false;
+    set("查询待补采岗位…");
+    update(0);
+    try {
+      const ids: number[] = await call("inbox_ids", { ...query, kind: "missing" });
+      let done = 0;
+      for (const id of ids) {
+        if (stop.current) break;
+        const row = await call("job_detail", { id });
+        set([done + 1 + " / " + ids.length, row.company, row.title].join(" · "));
+        if (missing(row)) await collect(id, () => stop.current);
+        update((++done / ids.length) * 100);
+        refreshJobs();
+      }
+      set(stop.current ? "已停止" : "本轮补采结束");
+    } catch (e) {
+      set(String(e));
+    } finally {
+      start(false);
+    }
+  }
+  return (
+    <>
+      {(count > 0 || running) && (
+        <Button variant="outline" onClick={batch}>
+          {running ? "补采进度" : "批量补采 · " + count}
+        </Button>
+      )}
+      <Dialog open={open} onOpenChange={show}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>批量补采</DialogTitle>
+            <DialogDescription>{message}</DialogDescription>
+          </DialogHeader>
+          <Progress value={progress} />
+          <Button onClick={() => (running ? (stop.current = true) : show(false))}>
+            {running ? "停止后续补采" : "完成"}
+          </Button>
+        </DialogContent>
+      </Dialog>
+    </>
+  );
+}
+export function JobDrawer({ id, close }: { id: number; close: () => void }) {
+  const [row, set] = useState<Detail>();
+  const [body, edit] = useState("");
+  const [image, preview] = useState("");
+  const [filename, name] = useState("");
+  const [attach, include] = useState(false);
+  const [checked, check] = useState(false);
+  const [busy, lock] = useState(false);
+  const [discard, ask] = useState(false);
+  const [error, warn] = useState("");
+  useEffect(() => {
+    let live = true;
+    let timer: ReturnType<typeof setTimeout>;
+    let snapshot = "";
+    async function load() {
+      try {
+        const next: Detail = await call("job_detail", { id });
+        const key = JSON.stringify([
+          next.task,
+          next.status,
+          next.authorized,
+          next.confirmed,
+          next.attachment,
+        ]);
+        if (!live) return;
+        if (snapshot !== key) {
+          check(false);
+          include(false);
+          preview("");
+          const resume = next.task
+            ? {
+                image: next.attachment ? await call("preview", { id: next.task }) : "",
+                filename: next.attachment,
+              }
+            : await call("settings");
+          if (!live) return;
+          preview(resume.image);
+          name(resume.filename);
+          if (!snapshot || next.task) edit(next.confirmed ?? next.body ?? "");
+          snapshot = key;
+        }
+        set(next);
+      } catch (e) {
+        if (live) warn(String(e));
+      }
+      if (live) timer = setTimeout(load, 4000);
+    }
+    load();
+    return () => {
+      live = false;
+      clearTimeout(timer);
+    };
+  }, [id]);
+  const editable = row && ["new", "draft"].includes(row.status);
+  function dismiss() {
+    if (busy) return;
+    if (editable && body !== (row.body ?? "")) ask(true);
+    else close();
+  }
+  async function action(op: string) {
+    if (!row || busy) return;
+    lock(true);
+    warn("");
+    try {
+      if (op === "open") return await call(op, { url: row.url });
+      if (op === "collect") {
+        await collect(id);
+        set(await call("job_detail", { id }));
+        refreshJobs();
+        return;
+      }
+      if (op === "authorize") {
+        if (!checked || row.status !== "queued" || !row.task || row.authorized) return;
+        await call(op, { id: row.task });
+      } else {
+        const p = { id, body: body.trim(), attach };
+        if (editable && p.body !== row.body && op !== "save" && (op !== "ignore" || p.body))
+          await call("save", p);
+        await call(op, p);
+      }
+      refreshJobs();
+      close();
+      toast.success(
+        op === "confirm"
+          ? "已加入待投递，尚未授权"
+          : op === "authorize"
+            ? "仅已授权该岗位"
+            : "已保存",
+      );
+    } catch (e) {
+      warn(String(e));
+    } finally {
+      lock(false);
+    }
+  }
+  return (
+    <Drawer
+      direction="right"
+      open
+      onOpenChange={(v) => {
+        if (!v) dismiss();
+      }}
+      handleOnly
+    >
+      <DrawerContent className="data-[vaul-drawer-direction=right]:sm:max-w-xl">
+        <DrawerHeader>
+          <div className="flex items-center gap-2">
+            <DrawerTitle className="min-w-0 flex-1 break-words">
+              {row?.title || "岗位详情"}
+            </DrawerTitle>
+            {row && <Badge variant="secondary">{phase(row.status)}</Badge>}
+            <Button variant="ghost" size="icon" aria-label="关闭岗位详情" onClick={dismiss}>
+              <X />
+            </Button>
+          </div>
+          <DrawerDescription>
+            {row &&
+              [row.company, row.location, row.experience, salary(row.salary)]
+                .filter(Boolean)
+                .join(" · ")}
+          </DrawerDescription>
+        </DrawerHeader>
+        <Separator />
+        {error && (
+          <Alert variant="destructive">
+            <AlertDescription>{error}</AlertDescription>
+          </Alert>
+        )}
+        {!row && !error && <Spinner className="m-auto" />}
+        {row && (
+          <>
+            <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-auto p-4">
+              <div className="flex items-center gap-2">
+                <h2 className="flex-1 font-medium">岗位详情</h2>
+                {missing(row) && (
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    disabled={busy}
+                    onClick={() => action("collect")}
+                  >
+                    补采
+                  </Button>
+                )}
+                <Button
+                  variant="outline"
+                  size="sm"
+                  disabled={!native || busy}
+                  onClick={() => action("open")}
+                >
+                  原岗位
+                  <ExternalLink data-icon="inline-end" />
+                </Button>
+              </div>
+              {!!row.tags?.length && (
+                <div className="flex flex-wrap gap-1">
+                  {row.tags.map((t) => (
+                    <Badge variant="outline" key={t}>
+                      {t}
+                    </Badge>
+                  ))}
+                </div>
+              )}
+              <p className="whitespace-pre-wrap break-words leading-relaxed">
+                {row.description || "暂无详情"}
+              </p>
+              <Separator />
+              <p className="text-muted-foreground">
+                {row.appSent
+                  ? "应用已投递 · " + row.appSent
+                  : row.resumeSeen
+                    ? "已发送简历 · " + row.resumeSeen
+                    : row.browserSeen
+                      ? "已沟通 · " + row.browserSeen
+                      : row.contacted
+                        ? "已沟通"
+                        : row.contacted === 0
+                          ? "页面显示可发起沟通"
+                          : "沟通状态未知"}
+              </p>
+              <FieldGroup>
+                {(editable || body) && (
+                  <Field>
+                    <FieldLabel htmlFor="draft">打招呼文案</FieldLabel>
+                    <Textarea
+                      id="draft"
+                      placeholder="写一段自我介绍…"
+                      value={body}
+                      disabled={busy}
+                      readOnly={!editable}
+                      onChange={(e) => edit(e.target.value)}
+                    />
+                  </Field>
+                )}
+                {editable && image && (
+                  <Field orientation="horizontal">
+                    <Checkbox id="attach" checked={attach} onCheckedChange={(v) => include(!!v)} />
+                    <FieldLabel htmlFor="attach">附上图片简历</FieldLabel>
+                  </Field>
+                )}
+                {image && (editable || !!row.task) && <Resume image={image} filename={filename} />}
+              </FieldGroup>
+              {row.result && (
+                <Alert>
+                  <AlertDescription>{row.result}</AlertDescription>
+                </Alert>
+              )}
+              {editable && !row.ready && (
+                <Alert>
+                  <AlertDescription>请先打开原岗位补全招聘者信息。</AlertDescription>
+                </Alert>
+              )}
+              {row.status === "queued" && (
+                <Alert>
+                  <AlertTitle>
+                    {row.authorized ? "已授权，等待扩展领取" : "核对本次投递"}
+                  </AlertTitle>
+                  <AlertDescription>
+                    {row.authorized
+                      ? "90 秒内未领取将自动失效。"
+                      : row.company +
+                        " · " +
+                        row.title +
+                        "，仅发送上方文案" +
+                        (image ? "和一张简历长图。" : "，无附件。") +
+                        (native ? "点击后扩展会真实发起沟通。" : "当前为模拟预览。")}
+                  </AlertDescription>
+                </Alert>
+              )}
+            </div>
+            <DrawerFooter>
+              {row.status === "queued" && !row.authorized && (
+                <Field orientation="horizontal">
+                  <Checkbox
+                    id="verify"
+                    checked={checked}
+                    onCheckedChange={(v) => check(v === true)}
+                  />
+                  <FieldLabel htmlFor="verify">已核对当前 BOSS 账号，并关闭平台自动招呼</FieldLabel>
+                </Field>
+              )}
+              <div className="flex flex-wrap justify-end gap-2">
+                {editable && (
+                  <>
+                    <Button variant="ghost" disabled={busy} onClick={() => action("ignore")}>
+                      忽略
+                    </Button>
+                    <Button
+                      variant="outline"
+                      disabled={busy || !body.trim()}
+                      onClick={() => action("save")}
+                    >
+                      保存草稿
+                    </Button>
+                    <Button
+                      disabled={busy || !body.trim() || !row.ready}
+                      onClick={() => action("confirm")}
+                    >
+                      加入待投递
+                    </Button>
+                  </>
+                )}
+                {row.status === "ignored" && (
+                  <Button disabled={busy} onClick={() => action("restore")}>
+                    恢复
+                  </Button>
+                )}
+                {row.status === "queued" && (
+                  <>
+                    <Button variant="outline" disabled={busy} onClick={() => action("cancel")}>
+                      撤回到草稿
+                    </Button>
+                    {!row.authorized && (
+                      <Button
+                        disabled={
+                          busy || !checked || !row.confirmed || !!(row.attachment && !image)
+                        }
+                        onClick={() => action("authorize")}
+                      >
+                        正式投递这个岗位
+                      </Button>
+                    )}
+                  </>
+                )}
+                {row.status === "review" && (
+                  <>
+                    <Button variant="outline" disabled={busy} onClick={() => action("cancel")}>
+                      核实未发送，退回草稿
+                    </Button>
+                    <Button disabled={busy} onClick={() => action("sent")}>
+                      核实已发送
+                    </Button>
+                  </>
+                )}
+              </div>
+            </DrawerFooter>
+          </>
+        )}
+        <Confirm
+          title="放弃未保存的文案？"
+          description="关闭后将丢失本次修改。"
+          action="放弃"
+          open={discard}
+          onOpenChange={ask}
+          onConfirm={close}
+        />
+      </DrawerContent>
+    </Drawer>
+  );
+}

@@ -20,6 +20,6 @@ async function main(action) {
 }
 
 main(process.argv[2]).catch(error => {
-  console.error(JSON.stringify({error:error.message === "fetch failed" ? "Start Offer Deck first" : error.message}));
+  console.error(JSON.stringify({error:error.message === "fetch failed" ? "Start Applyst first" : error.message}));
   process.exitCode = 1;
 });

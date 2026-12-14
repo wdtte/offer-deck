@@ -1,4 +1,4 @@
-# Offer Deck 技术路线
+# Applyst 技术路线
 
 ## 核心决策
 

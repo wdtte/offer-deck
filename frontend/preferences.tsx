@@ -1,84 +1,142 @@
-import * as React from "react"
-import {Check, Copy, Eye, EyeOff, FileUp, Settings, Trash2, X} from "lucide-react"
-import {Button} from "./button"
-import {Input} from "./input"
+import { useState } from "react";
+import { FileText } from "lucide-react";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Textarea } from "@/components/ui/textarea";
+import { FieldGroup, Field, FieldLabel, FieldDescription } from "@/components/ui/field";
+import {
+  Dialog,
+  DialogContent,
+  DialogHeader,
+  DialogTitle,
+  DialogDescription,
+  DialogTrigger,
+} from "@/components/ui/dialog";
+import { call, native } from "./desktop";
 
-function PasswordField() {
-  const [visible, setVisible] = React.useState(false)
-  const label = visible ? "隐藏密钥" : "显示密钥"
-  React.useEffect(()=>{
-    const dialog = document.querySelector("#prefs")!
-    const reset = ()=>setVisible(false)
-    dialog.addEventListener("close", reset)
-    return ()=>dialog.removeEventListener("close", reset)
-  },[])
-  return <>
-    <label htmlFor="secret">API Key</label>
-    <div className="token-field">
-      <Input id="secret" type={visible?"text":"password"} autoComplete="off"
-        spellCheck={false} placeholder="留空沿用此地址的密钥"/>
-      <Button type="button" variant="outline" title={label} aria-label={label}
-        onClick={()=>setVisible(!visible)}>{visible?<EyeOff/>:<Eye/>}</Button>
-    </div>
-    <small>密钥以明文保存在本机 SQLite 数据库中。</small>
-  </>
+export function Resume({ image, filename }: { image: string; filename: string }) {
+  return (
+    <Dialog>
+      <DialogTrigger asChild>
+        <Button variant="outline" className="max-w-full">
+          <FileText data-icon="inline-start" />
+          <span className="truncate">{filename || "简历预览"}</span>
+        </Button>
+      </DialogTrigger>
+      <DialogContent className="max-h-[90vh] overflow-auto sm:max-w-3xl">
+        <DialogHeader>
+          <DialogTitle>简历预览</DialogTitle>
+          <DialogDescription>{filename}</DialogDescription>
+        </DialogHeader>
+        <img alt="完整简历" className="w-full" src={"data:image/jpeg;base64," + image} />
+      </DialogContent>
+    </Dialog>
+  );
 }
-
-function CopyField() {
-  return <section className="form-group">
-    <label htmlFor="token">扩展配对码</label>
-    <div className="token-field">
-      <Input readOnly id="token" onFocus={e=>e.target.select()}/>
-      <Button type="button" variant="outline" id="copy-token" aria-live="polite">
-        <span><Copy/>复制</span><span><Check/>已复制</span>
-      </Button>
-    </div>
-  </section>
-}
-
-function ResumeField() {
-  const file = React.useRef<HTMLInputElement>(null)
-  return <section className="form-group">
-    <div className="token-field">
-      <strong>PDF 简历</strong>
-      <Input ref={file} id="pdf" type="file" hidden accept="application/pdf,.pdf"/>
-      <Button type="button" variant="outline" id="choose-pdf" onClick={()=>file.current?.click()}>
-        <FileUp/><span>选择 PDF</span>
-      </Button>
-      <Button type="button" id="remove" variant="ghost" title="移除简历" aria-label="移除简历"><Trash2/></Button>
-    </div>
-    <small>最多 20 MB、12 页，多页将拼接为一张 JPEG。</small>
-    <div id="preview"/>
-    <label htmlFor="resume">简历文字</label>
-    <textarea id="resume" placeholder="上传后可校正文字，扫描件请手动填写"/>
-    <small>文字修改仅用于 AI，不改变发送的图片。</small>
-  </section>
-}
-
-export function Preferences() {
-  return <form method="dialog" className="dialog-shell">
-    <header className="dialog-header">
-      <Settings size={19}/><h2 id="prefs-heading">偏好设置</h2>
-      <Button variant="ghost" type="submit" className="dialog-close" aria-label="关闭设置"><X size={18}/></Button>
-    </header>
-    <CopyField/>
-    <section className="form-group llm">
-      <div className="model-fields">
-        <label>Base URL<Input id="base" placeholder="https://api.openai.com/v1"/></label>
-        <label>Model<Input id="model" placeholder="模型名称"/></label>
-      </div>
-      <PasswordField/>
-      <small>生成文案或分析岗位时，将简介、简历文字和 JD 发送至该地址。</small>
-    </section>
-    <ResumeField/>
-    <section className="form-group">
-      <label htmlFor="profile">个人简介</label>
-      <textarea id="profile" placeholder="填写真实经历、技术栈和求职意向"/>
-    </section>
-    <div className="storage-path"><span>本地数据位置</span><small id="path"/></div>
-    <footer className="dialog-footer">
-      <Button type="submit" variant="outline">取消</Button>
-      <Button id="done" type="button" className="primary">保存设置</Button>
-    </footer>
-  </form>
+export function Preferences({
+  config,
+  change,
+  processing,
+  setProcessing,
+}: {
+  config: any;
+  change: (patch: object) => void;
+  processing: boolean;
+  setProcessing: (v: boolean) => void;
+}) {
+  const [error, warn] = useState("");
+  async function pdf(file: File) {
+    warn("");
+    try {
+      if (!/\.pdf$/i.test(file.name) || file.size > 20 * 1024 * 1024)
+        throw Error("请选择 20 MB 以内的 PDF");
+      setProcessing(true);
+      const data = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result).split(",")[1]);
+        reader.onerror = () => reject("无法读取文件");
+        reader.readAsDataURL(file);
+      });
+      const { text, image } = await call("pdf", { data });
+      change({ resume: text, image, filename: file.name });
+    } catch (e) {
+      warn(String(e));
+    } finally {
+      setProcessing(false);
+    }
+  }
+  return (
+    <FieldGroup className="gap-5">
+      <FieldGroup className="rounded-2xl bg-muted p-4">
+        {Object.entries({ base: "Base URL", model: "模型", key: "API Key" }).map(
+          ([name, label]) => (
+            <Field key={name}>
+              <FieldLabel htmlFor={name}>{label}</FieldLabel>
+              <Input
+                id={name}
+                autoComplete="off"
+                disabled={name === "key" && !native}
+                type={name === "key" ? "password" : "text"}
+                placeholder={
+                  name === "key" ? (native ? "留空沿用已保存的密钥" : "预览模式已禁用密钥输入") : ""
+                }
+                value={config[name]}
+                onChange={(e) => change({ [name]: e.target.value })}
+              />
+              {name === "key" && (
+                <FieldDescription>
+                  密钥在本机数据库明文保存。起草文案时，岗位、简介和简历文字会发给配置的模型。
+                </FieldDescription>
+              )}
+            </Field>
+          ),
+        )}
+      </FieldGroup>
+      <FieldGroup className="rounded-2xl bg-muted p-4">
+        <Field>
+          <FieldLabel htmlFor="profile">个人简介</FieldLabel>
+          <Textarea
+            id="profile"
+            value={config.profile}
+            onChange={(e) => change({ profile: e.target.value })}
+          />
+        </Field>
+        <Field>
+          <FieldLabel htmlFor="pdf">{processing ? "正在处理…" : "导入 PDF 简历"}</FieldLabel>
+          <Input
+            type="file"
+            id="pdf"
+            disabled={!native || processing}
+            accept=".pdf"
+            onChange={(e) => {
+              const f = e.target.files?.[0];
+              if (f) pdf(f);
+              e.target.value = "";
+            }}
+          />
+          {error && <FieldDescription role="alert">{error}</FieldDescription>}
+          {config.image && <Resume image={config.image} filename={config.filename} />}
+          {(config.filename || config.image) && (
+            <Button
+              disabled={processing}
+              variant="outline"
+              onClick={() => change({ resume: "", image: "", filename: "" })}
+            >
+              移除简历
+            </Button>
+          )}
+        </Field>
+        <Field>
+          <FieldLabel htmlFor="resume">简历文字</FieldLabel>
+          <Textarea
+            className="max-h-64"
+            id="resume"
+            disabled={processing}
+            value={config.resume}
+            onChange={(e) => change({ resume: e.target.value })}
+          />
+        </Field>
+      </FieldGroup>
+    </FieldGroup>
+  );
 }

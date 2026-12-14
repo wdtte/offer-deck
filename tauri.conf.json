@@ -1,11 +1,11 @@
 {
-  "productName": "Offer Deck",
+  "productName": "Applyst",
   "identifier": "local.jobdesk.app",
   "build": { "frontendDist": "ui" },
   "app": {
     "windows": [
       {
-        "title": "Offer Deck",
+        "title": "Applyst",
         "width": 1210,
         "height": 800,
         "minWidth": 900,

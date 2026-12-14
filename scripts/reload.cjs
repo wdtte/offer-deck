@@ -29,7 +29,7 @@ async function app() {
     if (running()) throw Error("旧应用未退出，已停止打包");
   }
   execFileSync("sh", ["package-mac.sh"], {stdio:"inherit"});
-  execFileSync("open", [join(process.cwd(),"Offer Deck.app")]);
+  execFileSync("open", [join(process.cwd(),"Applyst.app")]);
   for (let i=0; i<50; i++) {
     await wait(200);
     try {
@@ -37,7 +37,7 @@ async function app() {
         method:"POST", headers:{"X-Token":fs.readFileSync(join(dir,"token"),"utf8").trim()},
         body:"{}", signal:AbortSignal.timeout(500),redirect:"error"
       });
-      if (res.ok && await res.json() === true) return console.log("Offer Deck 已启动");
+      if (res.ok && await res.json() === true) return console.log("Applyst 已启动");
     } catch {}
   }
   throw Error("应用启动超时，请检查 17639 端口");
@@ -55,7 +55,7 @@ function extension() {
     server.close();
   });
   const timer = setTimeout(() => {
-    console.error("未收到扩展回执。请在 chrome://extensions 重新加载本仓库的 Offer Deck 扩展。");
+    console.error("未收到扩展回执。请在 chrome://extensions 重新加载本仓库的 Applyst 扩展。");
     process.exitCode = 1;
     server.close();
   }, 80000);

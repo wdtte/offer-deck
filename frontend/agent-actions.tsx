@@ -1,5 +1,14 @@
 import * as React from "react";
-import { Button } from "./button";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import {
+  AlertDialog,
+  AlertDialogContent,
+  AlertDialogHeader,
+  AlertDialogTitle,
+  AlertDialogDescription,
+  AlertDialogFooter,
+} from "@/components/ui/alert-dialog";
 
 export const labels: Record<string, string> = {
   ignored: "忽略",
@@ -83,68 +92,68 @@ export function useConfirmation() {
   };
 }
 function Confirmation({ name, args, preview, resolve }: Proposal) {
-  const ref = React.useRef<HTMLDialogElement>(null);
-  React.useEffect(() => {
-    ref.current?.showModal();
-  }, []);
   const action = labels[name === "mark_jobs" ? args.status : name];
   return (
-    <dialog
-      ref={ref}
-      className="agent-settings proposal"
-      onCancel={() => resolve(false)}
-      aria-label="确认本次修改"
+    <AlertDialog
+      open
+      onOpenChange={(open) => {
+        if (!open) resolve(false);
+      }}
     >
-      <header>
-        <strong>
-          {action} · {preview.changed} 个岗位
-        </strong>
-      </header>
-      <section className="overflow-auto p-4">
-        <p>{args.reason || "撤销上一次" + labels[preview.action]}</p>
-        {args.note && <p>{args.note}</p>}
-        {args.tags && <p>{args.tags.join(" / ")}</p>}
-        {name === "create_apply_plan" && (
-          <p>
-            {args.start_date} 至 {args.end_date} · 每天最多 {args.daily} 个 · 每周最多{" "}
-            {args.weekly ?? args.daily * 7} 个
-          </p>
-        )}
-        {preview.rows.map((r: any) => {
-          const item = r.items.find((v: any) => v.plan === preview.plan_id || v.id === args.item_id);
-          const e = args.items?.find((v: any) => v.id === r.id);
-          return (
-            <article key={r.id} className="border-b py-3">
-              {item && (
-                <strong>
-                  {item.date} · #{item.priority} · {phase(item.status)}　
-                </strong>
-              )}
-              {r.title} · {r.company}{" "}
-              <small>
-                #{r.id} {r.from !== r.to && phase(r.from) + " → " + phase(r.to)}
-              </small>
-              {e && (
-                <p>
-                  {e.tech_tags.join(" / ")} · {e.seniority} · {e.summary}
-                  <br />
-                  原文 · {e.evidence}
-                </p>
-              )}
-            </article>
-          );
-        })}
-      </section>
-      <footer>
-        <small>仅修改本机数据，不会发送消息</small>
-        <Button variant="outline" onClick={() => resolve(false)}>
-          取消
-        </Button>
-        <Button onClick={() => resolve(true)}>
-          {action} · {preview.changed}
-        </Button>
-      </footer>
-    </dialog>
+      <AlertDialogContent>
+        <AlertDialogHeader>
+          <AlertDialogTitle>
+            {action} · {preview.changed} 个岗位
+          </AlertDialogTitle>
+          <AlertDialogDescription>仅修改本机数据，不会发送消息</AlertDialogDescription>
+        </AlertDialogHeader>
+        <section className="max-h-[55vh] overflow-auto text-sm">
+          <p>{args.reason || "撤销上一次" + labels[preview.action]}</p>
+          {args.note && <p>{args.note}</p>}
+          {args.tags && <p>{args.tags.join(" / ")}</p>}
+          {name === "create_apply_plan" && (
+            <p>
+              {args.start_date} 至 {args.end_date} · 每天最多 {args.daily} 个 · 每周最多{" "}
+              {args.weekly ?? args.daily * 7} 个
+            </p>
+          )}
+          {preview.rows.map((r: any) => {
+            const item = r.items.find(
+              (v: any) => v.plan === preview.plan_id || v.id === args.item_id,
+            );
+            const e = args.items?.find((v: any) => v.id === r.id);
+            return (
+              <article key={r.id} className="border-b py-3">
+                {item && (
+                  <strong>
+                    {item.date} · #{item.priority} · {phase(item.status)}　
+                  </strong>
+                )}
+                {r.title} · {r.company}{" "}
+                <small>
+                  #{r.id} {r.from !== r.to && phase(r.from) + " → " + phase(r.to)}
+                </small>
+                {e && (
+                  <p>
+                    {e.tech_tags.join(" / ")} · {e.seniority} · {e.summary}
+                    <br />
+                    原文 · {e.evidence}
+                  </p>
+                )}
+              </article>
+            );
+          })}
+        </section>
+        <AlertDialogFooter>
+          <Button variant="outline" onClick={() => resolve(false)}>
+            取消
+          </Button>
+          <Button onClick={() => resolve(true)}>
+            {action} · {preview.changed}
+          </Button>
+        </AlertDialogFooter>
+      </AlertDialogContent>
+    </AlertDialog>
   );
 }
 
@@ -158,12 +167,15 @@ export function PlanTable({
   busy: boolean;
 }) {
   return (
-    <div className="agent-scroll">
+    <div className="overflow-auto">
       <p className="pb-3 text-sm">
         {plan.reason} · 每天最多 {plan.daily} 个，每周最多 {plan.weekly} 个
       </p>
       {plan.rows.map((r) => (
-        <article key={r.item_id} className="flex flex-wrap items-center gap-2 border-b py-3 text-sm">
+        <article
+          key={r.item_id}
+          className="flex flex-wrap items-center gap-2 border-b py-3 text-sm"
+        >
           <div className="min-w-32 flex-1">
             #{r.priority} {r.title}
             <br />
@@ -171,7 +183,8 @@ export function PlanTable({
               {r.company} · {r.salary}
             </small>
           </div>
-          <input
+          <Input
+            className="w-36"
             type="date"
             disabled={busy || r.status === "removed"}
             value={r.scheduled_date}
@@ -180,7 +193,11 @@ export function PlanTable({
             aria-label={"调整日期 " + r.title}
             onChange={(e) => {
               if (e.target.value)
-                update({ item_id: r.item_id, scheduled_date: e.target.value, reason: "手动调整日期" });
+                update({
+                  item_id: r.item_id,
+                  scheduled_date: e.target.value,
+                  reason: "手动调整日期",
+                });
             }}
           />
           <span>{phase(r.status)}</span>
@@ -189,7 +206,9 @@ export function PlanTable({
               disabled={busy}
               size="sm"
               variant="outline"
-              onClick={() => update({ item_id: r.item_id, status: "done", reason: "手动完成计划项" })}
+              onClick={() =>
+                update({ item_id: r.item_id, status: "done", reason: "手动完成计划项" })
+              }
             >
               标记完成
             </Button>

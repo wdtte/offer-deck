@@ -1,6 +1,6 @@
 {
   "identifier": "main-capability",
-  "description": "Window controls required by the Offer Deck main window",
+  "description": "Window controls required by the Applyst main window",
   "windows": [
     "main"
   ],

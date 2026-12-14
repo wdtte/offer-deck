@@ -379,7 +379,7 @@ fn main() {
  let _=req.respond(tiny_http::Response::from_string(out.to_string()).with_status_code(code));
  });
  Ok(())
- }).invoke_handler(tauri::generate_handler![call,agent_stream]).run(tauri::generate_context!()).expect("Offer Deck");
+ }).invoke_handler(tauri::generate_handler![call,agent_stream]).run(tauri::generate_context!()).expect("Applyst");
 }
 
 #[test]

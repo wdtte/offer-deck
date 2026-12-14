@@ -1,143 +1,128 @@
-import {Assistant} from "./assistant"
-import * as React from "react"
-import {createRoot} from "react-dom/client"
-import {createPortal, flushSync} from "react-dom"
-import {ExternalLink, ListFilter, RotateCcw} from "lucide-react"
-import {Button} from "./button"
-import {Preferences} from "./preferences"
-import {Input} from "./input"
-import {Table, TableHeader, TableHead, TableRow, TableBody, TableCell} from "./table"
-import {Compass, ChevronLeft, ChevronRight, Search, RefreshCw, Inbox, Clock, FilePen, Send, Loader, Check, MessagesSquare, AlertCircle, SkipForward, Archive} from "lucide-react"
+import { useState } from "react";
+import { createRoot } from "react-dom/client";
+import { ThemeProvider, useTheme } from "next-themes";
+import { BriefcaseBusiness, CalendarDays, MessageCircle, Plug, Sun, Moon } from "lucide-react";
+import { Button } from "@/components/ui/button";
+import { Separator } from "@/components/ui/separator";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
+import { Notifications } from "@/components/notifications";
+import { Assistant } from "./assistant";
+import { Jobs } from "./jobs";
+import { Connector } from "./connector";
+import { JobDrawer } from "./job-drawer";
 
-function mount(selector: string) {
-  const root = createRoot(document.querySelector(selector)!)
-  return (node: React.ReactNode) => flushSync(() => root.render(node))
+const tabs = [
+  { value: "chat", label: "聊天", icon: MessageCircle },
+  { value: "jobs", label: "全部岗位", icon: BriefcaseBusiness },
+  { value: "plans", label: "投递计划", icon: CalendarDays },
+  { value: "connector", label: "Connector", icon: Plug },
+];
+
+function SidebarTooltip({ children }: { children: string }) {
+  return (
+    <TooltipContent
+      side="right"
+      sideOffset={13}
+      showArrow={false}
+      className="rounded-lg bg-sidebar-accent/90 px-2 py-1.5 text-xs leading-4 text-sidebar-accent-foreground shadow-sm backdrop-blur-md"
+    >
+      {children}
+    </TooltipContent>
+  );
 }
-mount("#assistant")(<Assistant/>)
-mount("#prefs")(<Preferences/>)
-const toolbar = mount(".top-actions")
-function renderToolbar(active:boolean) {
-  toolbar(<>
-  <label className="search-box" htmlFor="search">
-    <Search size={16}/><Input type="search" id="search" aria-label="搜索岗位、公司、城市或技能标签" placeholder="搜索岗位、公司、城市或技能" autoComplete="off"/>
-    <kbd>⌘ K</kbd>
-  </label>
-  <Button id="discover" variant={active?"destructive":"outline"} aria-pressed={active}
-    title={active?"停止从 BOSS 推荐列表采集岗位":"从 BOSS 推荐列表发现岗位，10 分钟后自动停止"}>
-    <Compass size={16}/><span>{active?"停止发现":"发现推荐"}</span>
-  </Button>
-  <Button id="batch" hidden variant="outline">一键补采</Button>
-  <Button id="outbox">待投递</Button>
-  <Button id="refresh" size="icon" variant="outline" title="刷新" aria-label="刷新"><RefreshCw size={16}/></Button>
-  </>)
+
+function App() {
+  const [tab, go] = useState("chat");
+  const [job, inspect] = useState<number | null>(null);
+  const [outbox, showQueue] = useState(0);
+  const { resolvedTheme, setTheme } = useTheme();
+  const dark = resolvedTheme === "dark";
+  return (
+    <TooltipProvider>
+      <Tabs
+        value={tab}
+        onValueChange={go}
+        orientation="vertical"
+        className="h-dvh w-full gap-0 overflow-hidden"
+      >
+        <nav
+          aria-label="工作区"
+          className="workspace-nav flex h-full w-14 shrink-0 flex-col items-center justify-center-safe gap-3.5 overflow-y-auto border-r bg-sidebar py-3 md:w-20"
+          onPointerDownCapture={(e) => {
+            e.currentTarget.dataset.pointer = "";
+          }}
+          onKeyDownCapture={(e) => {
+            delete e.currentTarget.dataset.pointer;
+          }}
+          onBlurCapture={(e) => {
+            if (!e.currentTarget.contains(e.relatedTarget)) delete e.currentTarget.dataset.pointer;
+          }}
+          data-tauri-drag-region
+        >
+          <TabsList aria-label="主导航" className="shrink-0 gap-3 bg-transparent p-0">
+            {tabs.map(({ value, label, icon: Icon }) => (
+              <Tooltip key={value}>
+                <TooltipTrigger asChild>
+                  <span className="flex">
+                    <TabsTrigger
+                      className="size-11 flex-none rounded-full border-0 p-0 text-sidebar-foreground/90! hover:bg-sidebar-accent hover:text-sidebar-accent-foreground! group-data-vertical/tabs:w-11 group-data-vertical/tabs:justify-center data-active:bg-sidebar-accent! data-active:text-sidebar-accent-foreground!"
+                      aria-label={label}
+                      value={value}
+                    >
+                      <Icon className="size-6" />
+                    </TabsTrigger>
+                  </span>
+                </TooltipTrigger>
+                <SidebarTooltip>{label}</SidebarTooltip>
+              </Tooltip>
+            ))}
+          </TabsList>
+          <Separator className="data-horizontal:w-7" />
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button
+                className="size-11 shrink-0 rounded-full text-sidebar-foreground/90 hover:bg-sidebar-accent hover:text-sidebar-accent-foreground"
+                size="icon"
+                variant="ghost"
+                aria-label={dark ? "浅色模式" : "深色模式"}
+                onClick={() => setTheme(dark ? "light" : "dark")}
+              >
+                {dark ? <Sun className="size-6" /> : <Moon className="size-6" />}
+              </Button>
+            </TooltipTrigger>
+            <SidebarTooltip>{dark ? "浅色模式" : "深色模式"}</SidebarTooltip>
+          </Tooltip>
+        </nav>
+        <TabsContent forceMount value="chat" className="flex min-w-0 data-[state=inactive]:hidden">
+          <Assistant
+            open={tab === "chat"}
+            inspect={inspect}
+            outbox={() => {
+              showQueue((n) => n + 1);
+              go("jobs");
+            }}
+          />
+        </TabsContent>
+        <TabsContent value="jobs" forceMount className="min-w-0 data-[state=inactive]:hidden">
+          <Jobs active={tab === "jobs"} outbox={outbox} inspect={inspect} />
+        </TabsContent>
+        <TabsContent value="plans" data-tauri-drag-region />
+        <TabsContent
+          value="connector"
+          forceMount
+          className="min-w-0 overflow-y-auto data-[state=inactive]:hidden"
+        >
+          <Connector active={tab === "connector"} />
+        </TabsContent>
+      </Tabs>
+      {job !== null && <JobDrawer key={job} id={job} close={() => inspect(null)} />}
+      <Notifications chat={tab === "chat"} />
+    </TooltipProvider>
+  );
 }
-renderToolbar(false)
-Object.assign(window,{renderToolbar})
-mount("#pager")(<>
-  <span id="range"/>
-  <select id="size" aria-label="每页条数" defaultValue="20">
-    {[10,20,50,100].map(n=><option key={n} value={n}>{n} 条 / 页</option>)}
-  </select>
-  <Button id="prev" variant="ghost" title="上一页" aria-label="上一页"><ChevronLeft size={16}/></Button>
-  <select id="pages" aria-label="跳转到指定页"/>
-  <Button id="next" variant="ghost" title="下一页" aria-label="下一页"><ChevronRight size={16}/></Button>
-</>)
-const navigation = mount(".sidebar nav")
-const table = mount(".list-card")
-const selectionActions = mount("#selection-actions")
-const icons = {applied:Check,replied:MessagesSquare,rejected:SkipForward,all:Inbox,new:Clock,draft:FilePen,queued:Send,sending:Loader,sent:Check,contacted:MessagesSquare,review:AlertCircle,skipped:SkipForward,ignored:Archive}
-type Status = keyof typeof icons
-type Job = {id:number,url:string,company:string,title:string,logo?:number,location:string,experience:string,salary:string,status:Status,authorized:boolean,date:string,unavailable?:number}
-type Filters = Record<"location"|"experience"|"detail",string>
-type FilterProps = {options:{city:string[],exp:string[]}, filters:Filters, change:(next:Filters)=>void}
-function HeaderFilter({field,options:choices,filters,change}: FilterProps & {field:keyof Filters}) {
-  const name = {location:"城市",experience:"经验",detail:"补采状态"}[field]
-  const value = filters[field]
-  const options = field==="detail" ? ["已补齐","待补采","不可访问"] :
-    Array.from(new Set([...choices[field==="location"?"city":"exp"],value])).filter(Boolean).sort((a,b)=>a.localeCompare(b,"zh-CN"))
-  const label = field==="detail" ? "岗位 / 公司" : field==="experience" ? "经验要求" : name
-  return <div className="column-tools">
-    <label className="column-filter" data-active={!!value} title={name+" · "+(value||"全部")}>
-      <span>{value ? (field==="detail" ? label+" · "+value : value) : label}</span>
-      <ListFilter size={14} aria-hidden="true"/>
-      <select aria-label={name} value={value} onChange={e=>change({...filters,[field]:e.target.value})}>
-        <option value="">全部{name}</option>
-        {options.map(option=><option key={option}>{option}</option>)}
-      </select>
-    </label>
-    {field==="detail" && Object.values(filters).some(Boolean) &&
-      <Button variant="ghost" size="icon" title="重置筛选" aria-label="重置筛选"
-        onClick={()=>change({location:"",experience:"",detail:""})}><RotateCcw size={14}/></Button>}
-  </div>
-}
-function JobLink({job}: {job:Job}) {
-  return <a className="job-link" href={job.url} title={job.title+" · 在浏览器打开原岗位"}
-    onClick={event=>event.stopPropagation()}>
-    <span>{job.title}</span><ExternalLink aria-hidden="true" size={14}/>
-  </a>
-}
-const heading = createRoot(document.createDocumentFragment())
-function renderJobTitle(target:HTMLElement, job:Job) {
-  flushSync(()=>heading.render(createPortal(<JobLink job={job}/>,target)))
-}
-type InboxProps = FilterProps & {
-  eligibleCount:number, markAll:()=>void, eligible:Set<number>, marked:Set<number>, ignoring:boolean, ignoreMarked:()=>void,
-  markJobs:(ids:Iterable<number>,checked:boolean)=>void,
-  jobs: Job[], labels: Record<Status,string>, counts: Record<Status,number>,
-  folder:Status, empty:string, salary:(value:string)=>string, open:(job:Job)=>void
-}
-function renderInbox({jobs,labels,counts,folder,empty,salary,open,eligibleCount,markAll,eligible,marked,ignoring,ignoreMarked,markJobs,...filterProps}:InboxProps) {
-  const pageIds = jobs.map(j=>j.id).filter(id=>eligible.has(id))
-  const checked = pageIds.filter(id=>marked.has(id)).length
-  selectionActions(marked.size ? <div className="selection-bar">
-    <span aria-live="polite">已选 {marked.size} 个岗位</span>
-    {marked.size < eligibleCount && <Button variant="ghost" disabled={ignoring}
-      onClick={markAll}>全选可忽略的 {eligibleCount} 项</Button>}
-    <Button variant="ghost" disabled={ignoring} onClick={()=>markJobs(marked,false)}>取消选择</Button>
-    <Button variant="outline" disabled={ignoring} onClick={ignoreMarked}>
-      <Archive size={15}/>{ignoring?"处理中…":"批量忽略"}
-    </Button>
-  </div> : null)
-  navigation((Object.keys(labels) as Status[]).map(k=>{
-    const Icon = icons[k]
-    return <Button key={k} variant="ghost" title={labels[k]} aria-label={labels[k]} data-folder={k}
-      className={k===folder?"active":""} aria-current={k===folder?"page":false}>
-      <span className="nav-icon"><Icon size={15}/></span>
-      <span className="nav-label">{labels[k]}</span><span className="nav-count">{counts[k]}</span>
-    </Button>
-  }))
-  table(<Table aria-label="岗位列表">
-    <TableHeader><TableRow>
-      {(["detail","location","experience"] as const).map(field=>
-        <TableHead key={field} scope="col"><div className="inbox-field">
-          {field==="detail" && eligibleCount>0 && <input type="checkbox" aria-label="全选本页可忽略岗位"
-            title="全选本页可忽略岗位" disabled={ignoring || !pageIds.length}
-            ref={el=>{if(el) el.indeterminate=checked>0 && checked<pageIds.length}}
-            checked={checked>0 && checked===pageIds.length}
-            onChange={e=>markJobs(pageIds,e.target.checked)}/>}
-          <HeaderFilter field={field} {...filterProps}/>
-        </div></TableHead>)}
-      {["薪资","状态","采集日期"].map(t=><TableHead key={t} scope="col">{t}</TableHead>)}
-    </TableRow></TableHeader>
-    <TableBody id="jobs">
-      {jobs.map(r=><TableRow key={r.id} onClick={()=>open(r)}>
-        <TableCell><div className="inbox-field">
-          {eligibleCount>0 && <input type="checkbox" aria-label={"选择岗位："+r.title+" "+r.company}
-            disabled={ignoring || !eligible.has(r.id)} checked={marked.has(r.id)}
-            onClick={e=>e.stopPropagation()} onChange={e=>markJobs([r.id],e.target.checked)}/>}
-          <div className="company-cell">
-          <span key={r.logo||r.company} aria-hidden="true" className="company-avatar" data-logo={r.logo||0}>{Array.from(r.company?.trim()||"职")[0]}</span>
-          <span><JobLink job={r}/>
-            <Button variant="ghost" aria-label={"查看岗位："+r.title} data-id={r.id}>{r.unavailable ? "不可访问 · " : ""}{r.company || "查看详情"}</Button>
-          </span>
-        </div></div></TableCell>
-        <TableCell>{r.location}</TableCell><TableCell>{r.experience||"待补全"}</TableCell>
-        <TableCell title={salary(r.salary)}>{salary(r.salary)}</TableCell>
-        <TableCell><em className={r.status}>{r.authorized && r.status==="queued"?"已授权":labels[r.status]}</em></TableCell>
-        <TableCell>{new Date(r.date.replace(" ","T")+"Z").toLocaleDateString("zh-CN")}</TableCell>
-      </TableRow>)}
-      {!jobs.length && <TableRow><TableCell colSpan={6}><div className="empty"><Inbox size={24}/><strong>{empty}</strong></div></TableCell></TableRow>}
-    </TableBody>
-  </Table>)
-}
-Object.assign(window,{renderInbox,renderJobTitle})
+createRoot(document.getElementById("root")!).render(
+  <ThemeProvider attribute="class" defaultTheme="dark">
+    <App />
+  </ThemeProvider>,
+);

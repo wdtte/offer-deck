@@ -1,6 +1,7 @@
 // JSON adaptation of the @nteract/codemirror-editor shadcn registry component.
 // https://nteract-elements.vercel.app/docs/editor/codemirror-editor
 import * as React from "react";
+import { useTheme } from "next-themes";
 import { json } from "@codemirror/lang-json";
 import { linter } from "@codemirror/lint";
 import { EditorView } from "@codemirror/view";
@@ -29,7 +30,12 @@ const extensions = [
     { delay: 200 },
   ),
 ];
-const setup = { foldGutter: true, lineNumbers: true, highlightActiveLine: true, autocompletion: false };
+const setup = {
+  foldGutter: true,
+  lineNumbers: true,
+  highlightActiveLine: true,
+  autocompletion: false,
+};
 
 export function CodeMirrorEditor({
   value,
@@ -39,15 +45,8 @@ export function CodeMirrorEditor({
   onValueChange: (v: string) => void;
 }) {
   const host = React.useRef<HTMLDivElement>(null);
-  const [dark, setDark] = React.useState(
-    () => window.matchMedia("(prefers-color-scheme: dark)").matches,
-  );
-  React.useEffect(() => {
-    const media = window.matchMedia("(prefers-color-scheme: dark)");
-    const change = () => setDark(media.matches);
-    media.addEventListener("change", change);
-    return () => media.removeEventListener("change", change);
-  }, []);
+  const { resolvedTheme } = useTheme();
+  const dark = resolvedTheme === "dark";
   const { setContainer } = useCodeMirror({
     value,
     onChange: onValueChange,
@@ -60,5 +59,5 @@ export function CodeMirrorEditor({
   React.useEffect(() => {
     setContainer(host.current);
   }, [setContainer]);
-  return <div ref={host} className="rule-code" data-slot="code-editor" />;
+  return <div ref={host} className="h-64 overflow-hidden rounded-lg border border-input" data-slot="code-editor" />;
 }

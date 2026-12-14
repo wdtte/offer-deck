@@ -27,7 +27,7 @@ let syncing = Promise.resolve();
 function sync() {
   syncing = syncing
     .then(flush)
-    .catch(() => store.set({ status: "待同步，请打开 Offer Deck 并检查配对" }));
+    .catch(() => store.set({ status: "待同步，请打开 Applyst 并检查配对" }));
   return syncing;
 }
 chrome.alarms.create("sync", { periodInMinutes: 1 });

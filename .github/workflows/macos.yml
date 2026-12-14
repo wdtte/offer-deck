@@ -1,4 +1,4 @@
-name: Build and publish Offer Deck for macOS
+name: Build and publish Applyst for macOS
 on:
   workflow_dispatch:
   push:
@@ -44,7 +44,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.target }}
-          path: target/${{ matrix.target }}/release/offer-deck
+          path: target/${{ matrix.target }}/release/applyst
           if-no-files-found: error
           retention-days: 1
 
@@ -68,7 +68,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' 'target/universal/Offer Deck.app/Contents/Info.plist')
+          version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' 'target/universal/Applyst.app/Contents/Info.plist')
           tag="v$version"
           if [ "$GITHUB_REF_TYPE" = tag ]; then
             test "$GITHUB_REF_NAME" = "$tag"
@@ -76,6 +76,6 @@ jobs:
             test "$GITHUB_REF" = refs/heads/main
             test -z "$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$tag" --jq '.[].ref')"
           fi
-          gh release create "$tag" --target "$GITHUB_SHA" --title "Offer Deck $version" \
-            --notes '适用于 macOS 13 及以上版本，支持 Apple Silicon 和 Intel。打开 DMG，将 Offer Deck 拖到「应用程序」。应用使用临时签名，未经 Apple 公证，首次启动可能受 macOS 限制。Chrome 扩展需单独下载并解压，在扩展程序页面开启开发者模式并加载解压目录。SHA256SUMS.txt 提供文件校验值。' \
-            target/downloads/Offer-Deck-macOS.dmg target/downloads/Offer-Deck-Chrome.zip target/downloads/SHA256SUMS.txt
+          gh release create "$tag" --target "$GITHUB_SHA" --title "Applyst $version" \
+            --notes '适用于 macOS 13 及以上版本，支持 Apple Silicon 和 Intel。打开 DMG，将 Applyst 拖到「应用程序」。应用使用临时签名，未经 Apple 公证，首次启动可能受 macOS 限制。Chrome 扩展需单独下载并解压，在扩展程序页面开启开发者模式并加载解压目录。SHA256SUMS.txt 提供文件校验值。' \
+            target/downloads/Applyst-macOS.dmg target/downloads/Applyst-Chrome.zip target/downloads/SHA256SUMS.txt
