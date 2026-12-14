@@ -1,0 +1,12 @@
+{
+  "productName": "JobDesk",
+  "identifier": "local.jobdesk.app",
+  "build": { "frontendDist": "ui" },
+  "app": {
+    "windows": [
+      { "title": "JobDesk", "width": 1210, "height": 800, "minWidth": 900 }
+    ],
+    "withGlobalTauri": true
+  },
+  "bundle": { "icon": [] }
+}

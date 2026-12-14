@@ -1,0 +1,6 @@
+target/
+gen/
+*.db*
+.env
+.DS_Store
+*.app/

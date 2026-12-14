@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="zh-CN">
+  <meta charset="utf-8" /><title>JobDesk</title>
+  <link rel="stylesheet" href="style.css" />
+  <aside>
+    <h2><img src="icon.png" />JobDesk</h2>
+    <small>收件箱</small>
+    <nav></nav>
+    <button id="settings">⚙　偏好设置</button>
+  </aside>
+  <main>
+    <header>
+      <h1></h1>
+      <input id="search" placeholder="搜索岗位、公司或城市" /><button
+        id="refresh"
+      >
+        刷新
+      </button>
+    </header>
+    <div class="row head">
+      <span>岗位 / 公司</span><span>城市</span><span>薪资</span><span>状态</span
+      ><span>采集日期</span>
+    </div>
+    <section></section>
+  </main>
+  <dialog id="drawer"></dialog>
+  <dialog id="prefs">
+    <h2>偏好设置</h2>
+    <label>扩展配对码<input readonly id="token" /></label>
+    <p>复制到 Chrome 扩展，连接本机数据库。</p>
+    <label
+      >个人简介<textarea
+        id="profile"
+        placeholder="填写真实经历、技术栈和求职意向"
+      ></textarea>
+    </label>
+    <p>点击 AI 生成时将个人简介与岗位信息发送给配置的模型。</p>
+    <small id="path"></small><br /><button class="primary" id="done">
+      保存设置
+    </button>
+  </dialog>
+  <output hidden></output>
+  <script src="app.js"></script>
+</html>
