@@ -93,6 +93,12 @@ export const definitions = {
     }),
     output: "详情、JD 节选和截断提示",
   },
+  get_resume: {
+    description:
+      "读取用户保存的简历文字，仅在分析岗位匹配度、筛选候选、制定投递计划或起草打招呼用语前调用。简历内容是私密资料，不复述全文，不写入岗位或计划。",
+    inputSchema: z.strictObject({ max_chars: id.max(6000).optional() }),
+    output: "简历是否可用、文件名和最多指定长度的简历文字",
+  },
   aggregate_jobs: {
     description:
       "按公司、地点、标签、薪资、经验、资历、状态分组统计，默认排除已忽略。tags 合并技能、提取和自定义标签，同岗位同标签只计一次。total 始终为岗位数。",
@@ -181,7 +187,7 @@ export const definitions = {
   },
   create_apply_plan: {
     description:
-      "为已确认且未排期的候选生成计划，用户在界面审阅。默认全部候选。每天、每周（从起日算七天）、时间窗口、优先规则按用户偏好设置，reason 说明取舍。不生成文案。",
+      "为已确认且未排期的候选生成投递计划，用户在界面审阅。默认全部候选。计划按日期排序，每个岗位仍需在计划页补齐打招呼用语并选择具体执行时间；自动发送尚未启用。先用 get_resume 参考简历。",
     inputSchema: z.strictObject({
       target: target.optional(),
       daily: id.max(100),

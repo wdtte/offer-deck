@@ -21,7 +21,7 @@ export const labels: Record<string, string> = {
   add_note: "设置备注",
   tag_jobs: "添加标签",
   enrich_jobs: "保存提取信息",
-  create_apply_plan: "确认计划",
+  create_apply_plan: "生成投递计划",
   update_plan_item: "调整计划",
   undo_last_operation: "撤销操作",
   pending: "待完成",

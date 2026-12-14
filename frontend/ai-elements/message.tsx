@@ -50,7 +50,7 @@ type ChatMessageProps = {
   onReact: (emoji: string) => void;
 };
 
-const quick = ["👍", "❤️", "😂", "😮", "😢", "🙏"];
+const quick = ["👍", "🎉", "👏", "😂", "👀", "🙏"];
 const extra = [
   "👏",
   "🔥",

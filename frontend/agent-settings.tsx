@@ -4,7 +4,6 @@ import {
   Save,
   Settings2,
   SlidersHorizontal,
-  FileUser,
   Tags,
   Wrench,
   X,
@@ -32,7 +31,7 @@ import {
 } from "@/components/ui/accordion";
 import { CodeBlock, CodeBlockContent } from "@/components/ui/code-block";
 import { Confirm, Choice } from "./shared";
-import { Preferences } from "./preferences";
+import { ModelPreferences } from "./preferences";
 import { call as rulesCall } from "./desktop";
 import { CodeMirrorEditor } from "./codemirror-editor";
 import { emptyRules, exampleRules, formatRules, parseRules, type Rule } from "./rule-json";
@@ -42,7 +41,7 @@ import { defaultPrompt, variables } from "./prompt";
 
 const categories = [
   { id: "prompt", label: "提示词与偏好", icon: SlidersHorizontal },
-  { id: "profile", label: "模型与简历", icon: FileUser },
+  { id: "profile", label: "模型与简介", icon: Settings2 },
   { id: "rules", label: "标题分类", icon: Tags },
   { id: "tools", label: "工具", icon: Wrench },
 ];
@@ -263,7 +262,7 @@ export function AgentSettings({ count }: { count: number }) {
               </TabsContent>
               {config && (
                 <TabsContent value="profile">
-                  <Preferences
+                  <ModelPreferences
                     config={config}
                     processing={processing}
                     setProcessing={processPDF}

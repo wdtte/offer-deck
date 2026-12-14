@@ -85,17 +85,19 @@ const sessions = new Map(
             { role: "assistant", content: "你想先从哪个方向开始？" },
           ]
         : [
-            { role: "user", content: "帮我看看杭州的前端岗位，优先考虑 React 和 TypeScript。" },
+            { role: "user", content: "帮我看看杭州的前端岗位，优先考虑 React 和 TypeScript。", createdAt: "2026-12-13T09:56:00" },
             {
               role: "assistant",
               content:
                 "我找到了 **3 个岗位**，其中两个更符合你的技术方向。\n\n- **云杉科技 · 前端开发工程师**　25‑35K，侧重产品开发。\n- **白帆网络 · 前端架构师**　35‑55K，侧重组件库与工程化。",
+              createdAt: "2026-12-13T09:57:00",
             },
-            { role: "user", content: "我更想做产品，先帮我准备第一个岗位的面试。" },
+            { role: "user", content: "我更想做产品，先帮我准备第一个岗位的面试。", createdAt: "2026-12-13T10:35:00" },
             {
               role: "assistant",
               content:
                 "建议先准备一个你从需求讨论跟到上线的项目。面试时可以按这三个问题来讲。\n\n1. 用户遇到了什么问题？\n2. 你为什么选择现在的实现方案？\n3. 上线后，你怎么判断体验有改善？\n\n你最近做过哪个让用户少走几步的功能？",
+              createdAt: "2026-12-13T10:36:00",
             },
           ],
       traces: i
@@ -125,7 +127,7 @@ let version = 1,
   settings = {
     base: "https://example.invalid/v1",
     model: "preview",
-    resume: "",
+    resume: "5 年前端开发经验，负责过 React 与 TypeScript 产品开发、组件库建设和性能优化。熟悉跨职能协作与用户体验改进。",
     image: "",
     filename: "",
   };
@@ -174,19 +176,19 @@ recordActivity("info", "浏览器连接", "上次连接已断开", 180000);
 recordActivity("info", "浏览器检测", "默认浏览器为 Google Chrome");
 recordActivity("warning", "扩展检测", "未检测到 Applyst 扩展");
 
-const plan = new Map([[46, { item: 1, date: "2026-12-16" }]]);
+const plan = new Map([[46, { item: 1, date: "2026-12-16", time: "10:30" }]]);
 async function mock(op, p) {
   const row = jobs.find((j) => j.id === p.id);
   switch (op) {
     case "plan_rows":
       return jobs.filter(j => [47,46,42,41,40].includes(j.id) && j.status !== "ignored").map(j => ({
         ...j, source: sessions.get("demo0")?.title, session: "demo0", item: null, date: null,
-        ...plan.get(j.id), draft: j.body, body: j.confirmed ?? j.body,
+        ...plan.get(j.id), time: plan.get(j.id)?.time || (j.task ? "14:00" : null), draft: j.body, body: j.confirmed ?? j.body,
         status: j.task ? j.status : plan.has(j.id) ? "planned" : "candidate",
       }));
     case "plan_save":
     case "plan_enqueue":
-      plan.set(p.id, { item: p.item || p.id, date: p.date });
+      plan.set(p.id, { item: p.item || p.id, date: p.date, time: p.time || "09:30" });
       await mock("save", p);
       if (op === "plan_enqueue") await mock("confirm", p);
       return true;
@@ -227,6 +229,7 @@ async function mock(op, p) {
       return jobs.filter((j) => p.ids?.includes(j.id));
     case "agent_tool":
       if (p.name === "context") return { total: jobs.length };
+      if (p.name === "get_resume") return { 可用: true, 文件名: "模拟简历", 内容: settings.resume };
       if (p.name === "search_jobs") {
         await new Promise((resolve) => setTimeout(resolve, 80));
         const rows = jobs.slice(0, roles.length);

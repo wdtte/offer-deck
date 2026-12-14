@@ -159,6 +159,28 @@ function measureChatInset(property: string) {
 const measureHeader = measureChatInset("--chat-header");
 const measureComposer = measureChatInset("--chat-composer");
 const measureInput = measureChatInset("--chat-input");
+type TimedMessage = ModelMessage & { createdAt: string };
+const gapBeforeTimestamp = 30 * 60 * 1000;
+
+function normalizeMessages(messages: ModelMessage[]): TimedMessage[] {
+  const now = Date.now();
+  return messages.map((message, index) => {
+    const value = (message as TimedMessage).createdAt;
+    const timestamp = value && !Number.isNaN(Date.parse(value))
+      ? value
+      : new Date(now - (messages.length - index) * 60_000).toISOString();
+    return { ...message, createdAt: timestamp };
+  });
+}
+
+function messageTime(timestamp: string) {
+  return new Intl.DateTimeFormat("en-US", {
+    month: "short",
+    day: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+  }).format(new Date(timestamp));
+}
 
 function ChatViewport({ sendCount, streaming, children }: {
   sendCount: number;
@@ -302,13 +324,13 @@ export function Assistant({
   const checkedIds = new Set(selected);
   const [drafts, edit] = React.useState<Record<number, string>>({});
   const [errors, report] = React.useState<Record<number, string>>({});
-  const [messages, setMessages] = React.useState<ModelMessage[]>([]);
+  const [messages, setMessages] = React.useState<TimedMessage[]>([]);
   const [sendCount, setSendCount] = React.useState(0);
   const [chatToolbar, setChatToolbar] = React.useState<HTMLDivElement | null>(null);
   const [replyIndex, setReplyIndex] = React.useState<number | null>(null);
   // Reserve the next bubble without adding a placeholder to the model history.
-  const displayMessages = replyIndex === messages.length
-    ? [...messages, { role: "assistant", content: "" }]
+  const displayMessages: TimedMessage[] = replyIndex === messages.length
+    ? [...messages, { role: "assistant", content: "", createdAt: new Date().toISOString() } as TimedMessage]
     : messages;
   const [reactions, setReactions] = React.useState<Record<number, string>>({});
   function toggleReaction(index: number, emoji: string) {
@@ -359,7 +381,7 @@ export function Assistant({
     show(data.view === "plan" && !restored ? null : (data.view ?? null));
     setMode(data.mode === "triage" ? "triage" : "browse");
     setSession(id);
-    setMessages(data.messages);
+    setMessages(normalizeMessages(data.messages));
     setReactions(id ? readReactions(id) : {});
     setTraces(data.traces ?? {});
     setReasoning({});
@@ -623,7 +645,7 @@ export function Assistant({
   function send() {
     if (!input.trim()) return;
     toast.dismiss("operation-notice");
-    const history: ModelMessage[] = [...messages, { role: "user", content: input.trim() }];
+    const history: TimedMessage[] = [...messages, { role: "user", content: input.trim(), createdAt: new Date().toISOString() }];
     const turn = history.length - 1;
     const id = session || crypto.randomUUID();
     const title =
@@ -638,7 +660,7 @@ export function Assistant({
     const contextIds = { session: id, turn, run_id: crypto.randomUUID(), step: 0 };
     const log = recorder(contextIds, call);
     let snapshot = { ...traces };
-    const save = async (messages: ModelMessage[]) => {
+    const save = async (messages: TimedMessage[]) => {
       await call("session_save", {
         session: id,
         title,
@@ -713,6 +735,7 @@ export function Assistant({
       await save(history);
       const finishRun = await log.begin("run", "assistant", history[turn].content);
       let answer = "";
+      const replyCreatedAt = new Date().toISOString();
       try {
         await drive();
       } catch (e) {
@@ -756,6 +779,7 @@ export function Assistant({
           /(发现|采集|推荐岗位|boss|直聘)/i.test(input);
         let stopped = false,
           readCount = 0;
+        let resumeRead = false;
         const seenDetails = new Set<number>();
         const cached = new Map<string, Promise<any>>();
         let discovery: string | undefined;
@@ -904,6 +928,19 @@ export function Assistant({
             );
             return { items };
           }
+          if (name === "get_resume") {
+            const settings = await readWhileActive<any>(signal, () => call("settings"));
+            const resume = String(settings.resume || "").trim();
+            resumeRead = true;
+            if (!resume) return { 可用: false, 状态: "未保存简历文字" };
+            const max = Math.min(args.max_chars ?? 3000, 6000);
+            return {
+              可用: true,
+              文件名: settings.filename || "未命名简历",
+              内容: resume.slice(0, max),
+              已截断: resume.length > max,
+            };
+          }
           if (name === "get_plan") {
             const data = await displayPlan(id, args, signal);
             view = "plan";
@@ -942,6 +979,8 @@ export function Assistant({
             view = "pool";
             return prepare(signal, currentPool, id);
           }
+          if (name === "create_apply_plan" && !resumeRead)
+            throw Error("请先读取简历，再基于候选生成投递计划");
           if (name === "enrich_jobs" && args.items.some((e: any) => !seenDetails.has(e.id)))
             throw Error("请先使用 get_job 核对本轮要提取的岗位");
           if (name === "mark_jobs" && args.status === "ignored" && !ignore)
@@ -1069,7 +1108,7 @@ export function Assistant({
             }
             if (event.type === "text-delta") {
               answer += event.text;
-              setMessages([...history, { role: "assistant", content: answer }]);
+              setMessages([...history, { role: "assistant", content: answer, createdAt: replyCreatedAt }]);
             }
           }
           if (answer.includes("<｜｜DSML｜｜")) {
@@ -1084,8 +1123,8 @@ export function Assistant({
           stopped = true;
           confirmChange.cancel();
           await chain;
-          const completed: ModelMessage[] = answer
-            ? [...history, { role: "assistant", content: answer }]
+          const completed: TimedMessage[] = answer
+            ? [...history, { role: "assistant", content: answer, createdAt: replyCreatedAt }]
             : history;
           setMessages(completed);
           await save(completed);
@@ -1286,6 +1325,8 @@ export function Assistant({
                       {displayMessages.map((m, i) => {
                         const user = m.role === "user";
                         const hasTrace = !!(traces[i]?.length || reasoning[i]?.length);
+                        const showTime = i === 0 ||
+                          Date.parse(m.createdAt) - Date.parse(displayMessages[i - 1].createdAt) > gapBeforeTimestamp;
                         return (
                           <MessageScrollerItem
                             key={i}
@@ -1295,6 +1336,11 @@ export function Assistant({
                               i > 0 && !(traces[i - 1]?.length || reasoning[i - 1]?.length) && "mt-4",
                             )}
                           >
+                            {showTime && (
+                              <time className="my-3 text-center text-sm text-muted-foreground" dateTime={m.createdAt}>
+                                {messageTime(m.createdAt)}
+                              </time>
+                            )}
                             <ChatMessage
                               text={String(m.content)}
                               user={user}

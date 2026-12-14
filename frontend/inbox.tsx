@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { ThemeProvider, useTheme } from "next-themes";
-import { BriefcaseBusiness, CalendarDays, MessageCircle, Plug, Sun, Moon } from "lucide-react";
+import { BriefcaseBusiness, CalendarDays, FileUser, MessageCircle, Plug, Sun, Moon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Separator } from "@/components/ui/separator";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
@@ -12,11 +12,13 @@ import { Jobs } from "./jobs";
 import { Plans } from "./plans";
 import { Connector } from "./connector";
 import { JobDrawer } from "./job-drawer";
+import { ResumeSettings } from "./preferences";
 
 const tabs = [
   { value: "chat", label: "聊天", icon: MessageCircle },
   { value: "jobs", label: "全部岗位", icon: BriefcaseBusiness },
   { value: "plans", label: "投递计划", icon: CalendarDays },
+  { value: "resume", label: "简历", icon: FileUser },
   { value: "connector", label: "Connector", icon: Plug },
 ];
 
@@ -153,6 +155,9 @@ function App() {
         </TabsContent>
         <TabsContent value="plans" className="min-w-0 overflow-y-auto">
           <Plans inspect={inspect} />
+        </TabsContent>
+        <TabsContent value="resume" forceMount className="min-w-0 overflow-y-auto data-[state=inactive]:hidden">
+          <ResumeSettings />
         </TabsContent>
         <TabsContent
           value="connector"

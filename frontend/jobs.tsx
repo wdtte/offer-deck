@@ -41,6 +41,7 @@ function pageNumbers(current: number, total: number) {
 
 type Row = {
   id: number;
+  url: string;
   title: string;
   company: string;
   salary: string;
@@ -270,7 +271,7 @@ export function Jobs({
           title={r.title}
           onClick={(e) => {
             e.stopPropagation();
-            inspect(r.id);
+            void call("open", { url: r.url }).catch((error) => toast.error(String(error)));
           }}
         >
           <span className="truncate">{r.title}</span>
@@ -340,7 +341,7 @@ export function Jobs({
     />
   );
   return (
-    <main className="flex h-full flex-col gap-4 p-4 lg:p-6" data-tauri-drag-region>
+    <main className="flex h-full min-h-0 flex-col gap-4 overflow-hidden p-4 lg:p-6" data-tauri-drag-region>
       <header className="flex flex-wrap items-center gap-3" data-tauri-drag-region>
         <h1 className="text-lg font-semibold">全部岗位</h1>
         <Badge variant="secondary">{page?.count ?? "…"}</Badge>
@@ -436,12 +437,16 @@ export function Jobs({
         </Alert>
       )}
       <div ref={list} className="min-h-0 flex-1 overflow-auto rounded-lg border">
-        <Table aria-label="全部岗位">
+        <Table
+          containerClassName="h-full overflow-auto"
+          className="border-separate border-spacing-0"
+          aria-label="全部岗位"
+        >
           <TableHeader>
             {table.getHeaderGroups().map((group) => (
               <TableRow key={group.id}>
                 {group.headers.map((h) => (
-                  <TableHead key={h.id}>
+                  <TableHead key={h.id} className="sticky top-0 z-10 bg-background shadow-[0_1px_0_var(--border)]">
                     {flexRender(h.column.columnDef.header, h.getContext())}
                   </TableHead>
                 ))}

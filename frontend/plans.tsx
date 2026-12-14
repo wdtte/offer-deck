@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { CalendarDays, CircleAlert, Sparkles } from "lucide-react";
+import { CalendarDays, CircleAlert, Clock3, ListChecks, Sparkles } from "lucide-react";
 import { toast } from "sonner";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -41,6 +41,7 @@ type Row = {
   source: string | null;
   item: number | null;
   date: string | null;
+  time?: string | null;
   title: string;
   company: string;
   salary: string;
@@ -77,6 +78,7 @@ function Editor({ row, close }: { row: Row; close: () => void }) {
   const [body, edit] = useState(row.body);
   const [original] = useState(() => row.date || new Date().toLocaleDateString("sv-SE"));
   const [date, schedule] = useState(original);
+  const [time, scheduleTime] = useState(row.time || "09:30");
   const [busy, lock] = useState("");
   const [error, warn] = useState("");
   const [discard, ask] = useState(false);
@@ -94,6 +96,7 @@ function Editor({ row, close }: { row: Row; close: () => void }) {
         session: row.session,
         item: row.item,
         date,
+        time,
         body: body.trim(),
         expected: {
           title: row.title,
@@ -136,7 +139,18 @@ function Editor({ row, close }: { row: Row; close: () => void }) {
               value={date}
               onChange={(e) => schedule(e.target.value)}
             />
-            <FieldDescription>日期仅用于排期。入队后，需单独核对并授权投递。</FieldDescription>
+            <FieldDescription>计划将按此日期排序。</FieldDescription>
+          </Field>
+          <Field>
+            <FieldLabel htmlFor="plan-time">计划时间</FieldLabel>
+            <Input
+              type="time"
+              id="plan-time"
+              disabled={!!busy}
+              value={time}
+              onChange={(e) => scheduleTime(e.target.value)}
+            />
+            <FieldDescription>精确到分钟。自动打招呼仍在调研，当前不会按此时间发送。</FieldDescription>
           </Field>
           <Field>
             <div className="flex items-center justify-between gap-2">
@@ -230,9 +244,23 @@ export function Plans({ inspect }: { inspect: (id: number) => void }) {
         <h1 className="text-xl font-semibold">投递计划</h1>
         {!native && <Badge variant="outline">模拟预览</Badge>}
         <div className="ml-auto">
-          <Choice label="投递状态" value={filter} onChange={select} options={groups} />
+          <div className="flex items-center gap-2">
+            <Button
+              variant={filter === "queue" ? "default" : "outline"}
+              size="sm"
+              onClick={() => select(filter === "queue" ? "" : "queue")}
+            >
+              <ListChecks data-icon="inline-start" />
+              投递队列
+            </Button>
+            <Choice label="投递状态" value={filter} onChange={select} options={groups} />
+          </div>
         </div>
       </header>
+      <Alert>
+        <Clock3 />
+        <AlertDescription>计划时间精确到分钟；自动打招呼尚未启用，入队后仍需逐岗位核对与授权。</AlertDescription>
+      </Alert>
       {error && (
         <Alert variant="destructive">
           <CircleAlert />
@@ -260,7 +288,7 @@ export function Plans({ inspect }: { inspect: (id: number) => void }) {
           <TableHeader>
             <TableRow>
               <TableHead>岗位</TableHead>
-              <TableHead className="hidden sm:table-cell">计划日期</TableHead>
+              <TableHead className="hidden sm:table-cell">计划时间</TableHead>
               <TableHead className="hidden md:table-cell">打招呼用语</TableHead>
               <TableHead>状态</TableHead>
               <TableHead className="text-right">操作</TableHead>
@@ -283,7 +311,7 @@ export function Plans({ inspect }: { inspect: (id: number) => void }) {
                   <FieldDescription className="sm:hidden">{r.date}</FieldDescription>
                 </TableCell>
                 <TableCell className="hidden max-w-40 sm:table-cell">
-                  {r.date || "—"}
+                  {r.date || "—"}{r.time ? " · " + r.time : ""}
                   <FieldDescription className="truncate" title={r.source || undefined}>
                     {r.source}
                   </FieldDescription>

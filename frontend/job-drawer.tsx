@@ -63,6 +63,22 @@ function missing(row: Detail) {
     salary(row.salary?.trim()) === "待补全"
   );
 }
+function JobDescription({ description }: { description: string }) {
+  if (!description) return <p className="leading-relaxed">暂无详情</p>;
+  return (
+    <div className="space-y-3 whitespace-pre-wrap break-words leading-relaxed">
+      {description.split(/\r?\n/).filter(Boolean).map((line, index) =>
+        /^(岗位职责|任职要求)$/.test(line.trim()) ? (
+          <h3 key={index} className="font-semibold text-foreground">
+            {line}
+          </h3>
+        ) : (
+          <p key={index}>{line}</p>
+        ),
+      )}
+    </div>
+  );
+}
 async function collect(id: number, stop = () => false) {
   const p = { id, ticket: crypto.randomUUID() };
   await call("prioritize_detail", p);
@@ -244,9 +260,12 @@ export function JobDrawer({ id, showApplication, close }: JobDrawerProps) {
       <DrawerContent className="data-[vaul-drawer-direction=right]:sm:max-w-xl">
         <DrawerHeader>
           <div className="flex items-center gap-2">
-            <DrawerTitle className="min-w-0 flex-1 break-words">
-              {row?.title || "岗位详情"}
-            </DrawerTitle>
+            <DrawerTitle className="min-w-0 flex-1 break-words">{row?.title || "岗位详情"}</DrawerTitle>
+            {canIgnore && (
+              <Button variant="ghost" size="sm" disabled={busy} onClick={() => action("ignore")}>
+                忽略
+              </Button>
+            )}
             {row && <Badge variant="secondary">{phase(row.status)}</Badge>}
             <Button variant="ghost" size="icon" aria-label="关闭岗位详情" onClick={dismiss}>
               <X />
@@ -270,7 +289,8 @@ export function JobDrawer({ id, showApplication, close }: JobDrawerProps) {
           <>
             <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-auto p-4">
               <div className="flex items-center gap-2">
-                <h2 className="flex-1 font-medium">岗位详情</h2>
+                <h2 className="font-medium">岗位详情</h2>
+                <div className="flex-1" />
                 {missing(row) && (
                   <Button
                     variant="outline"
@@ -281,15 +301,6 @@ export function JobDrawer({ id, showApplication, close }: JobDrawerProps) {
                     补采
                   </Button>
                 )}
-                <Button
-                  variant="outline"
-                  size="sm"
-                  disabled={!native || busy}
-                  onClick={() => action("open")}
-                >
-                  原岗位
-                  <ExternalLink data-icon="inline-end" />
-                </Button>
               </div>
               {!!row.tags?.length && (
                 <div className="flex flex-wrap gap-1">
@@ -300,9 +311,7 @@ export function JobDrawer({ id, showApplication, close }: JobDrawerProps) {
                   ))}
                 </div>
               )}
-              <p className="whitespace-pre-wrap break-words leading-relaxed">
-                {row.description || "暂无详情"}
-              </p>
+              <JobDescription description={row.description} />
               <Separator />
               <p className="text-muted-foreground">
                 {row.appSent
@@ -381,11 +390,6 @@ export function JobDrawer({ id, showApplication, close }: JobDrawerProps) {
                 </Field>
               )}
               <div className="flex flex-wrap justify-end gap-2">
-                {canIgnore && (
-                  <Button variant="ghost" disabled={busy} onClick={() => action("ignore")}>
-                    忽略
-                  </Button>
-                )}
                 {editable && (
                   <>
                     <Button
