@@ -1,5 +1,7 @@
 # Offer Deck
 
+开发前请阅读[技术路线](docs/architecture.md)和 [Agent 协作指南](AGENTS.md)。
+
 单账号 macOS 开发版。Rust + Tauri 2 + SQLite，界面使用内置 HTML/CSS/JS。Chrome 扩展采用 Manifest V3。为继续读取已有数据库和扩展配对信息，内部应用标识仍保留为 `local.jobdesk.app`。
 
 1. 在项目目录运行 `sh package-mac.sh && open "Offer Deck.app"`，或用 `cargo run` 开发。请只运行一个实例。
