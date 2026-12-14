@@ -4,7 +4,7 @@ body { --chat-width: clamp(290px, 26vw, 390px); }
   display:inline-flex; align-items:center; justify-content:center; gap:6px;
   background:var(--surface-soft); color:var(--ink); padding:8px; border-radius:8px;
 }
-#chat-trigger { position:fixed; right:16px; bottom:12px; z-index:5; box-shadow:var(--shadow-card); }
+#assistant-toggle:empty { display:none; }
 #chat-trigger:hover,.chat-bar button:hover,.chat-bar button[aria-pressed=true] { background:var(--accent-soft); color:var(--accent); }
 .chat-panel,.agent-page { display:flex; flex-direction:column; gap:14px; min-height:0; background:var(--surface); }
 .chat-panel { position:fixed; inset:0 0 0 auto; width:var(--chat-width); padding:42px 16px 18px; border-left:1px solid var(--line-strong); }
