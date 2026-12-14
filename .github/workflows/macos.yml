@@ -1,0 +1,81 @@
+name: Build and publish Offer Deck for macOS
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+env:
+  MACOSX_DEPLOYMENT_TARGET: '13.0'
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [aarch64-apple-darwin, x86_64-apple-darwin]
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - name: Install locked dependencies and Rust target
+        run: |
+          npm ci --replace-registry-host=always --registry=https://registry.npmjs.org
+          rustup toolchain install stable --profile minimal --target "$TARGET"
+          rustup default stable
+      - name: Check desktop and extension behavior
+        if: matrix.target == 'aarch64-apple-darwin'
+        run: |
+          node tests/extension.cjs
+          node --experimental-strip-types tests/job-tools.cjs
+          cargo test --release --locked --features tauri/custom-protocol --target "$TARGET"
+      - name: Build with embedded UI and Swift PDF helper
+        run: cargo build --release --locked --features tauri/custom-protocol --target "$TARGET"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: target/${{ matrix.target }}/release/offer-deck
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    runs-on: macos-15
+    timeout-minutes: 15
+    needs: build
+    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          path: target/slices
+      - name: Sign and verify universal app, disk image and extension
+        run: sh package-mac.sh --universal
+      - name: Publish public downloads without replacing previous releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' 'target/universal/Offer Deck.app/Contents/Info.plist')
+          tag="v$version"
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            test "$GITHUB_REF_NAME" = "$tag"
+          else
+            test "$GITHUB_REF" = refs/heads/main
+            test -z "$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$tag" --jq '.[].ref')"
+          fi
+          gh release create "$tag" --target "$GITHUB_SHA" --title "Offer Deck $version" \
+            --notes '适用于 macOS 13 及以上版本，支持 Apple Silicon 和 Intel。打开 DMG，将 Offer Deck 拖到「应用程序」。应用使用临时签名，未经 Apple 公证，首次启动可能受 macOS 限制。Chrome 扩展需单独下载并解压，在扩展程序页面开启开发者模式并加载解压目录。SHA256SUMS.txt 提供文件校验值。' \
+            target/downloads/Offer-Deck-macOS.dmg target/downloads/Offer-Deck-Chrome.zip target/downloads/SHA256SUMS.txt
