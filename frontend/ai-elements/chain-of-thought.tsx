@@ -80,10 +80,10 @@ export const ChainOfThought = memo(
 
 export type ChainOfThoughtHeaderProps = ComponentProps<
   typeof CollapsibleTrigger
-> & { icon?: LucideIcon };
+> & { icon?: LucideIcon; iconClassName?: string };
 
 export const ChainOfThoughtHeader = memo(
-  ({ className, children, icon: Icon = CircleCheck, ...props }: ChainOfThoughtHeaderProps) => {
+  ({ className, children, icon: Icon = CircleCheck, iconClassName, ...props }: ChainOfThoughtHeaderProps) => {
     const { isOpen, setIsOpen } = useChainOfThought();
 
     return (
@@ -95,7 +95,7 @@ export const ChainOfThoughtHeader = memo(
           )}
           {...props}
         >
-          <Icon className="size-4 shrink-0" />
+          <Icon className={cn("size-4 shrink-0", iconClassName)} />
           <span className="flex-1 text-left">
             {children ?? "Chain of Thought"}
           </span>
@@ -113,6 +113,7 @@ export const ChainOfThoughtHeader = memo(
 
 export type ChainOfThoughtStepProps = ComponentProps<"div"> & {
   icon?: LucideIcon;
+  iconClassName?: string;
   label: ReactNode;
   description?: ReactNode;
   status?: "complete" | "active" | "pending";
@@ -122,6 +123,7 @@ export const ChainOfThoughtStep = memo(
   ({
     className,
     icon: Icon = DotIcon,
+    iconClassName,
     label,
     description,
     status = "complete",
@@ -145,7 +147,7 @@ export const ChainOfThoughtStep = memo(
         {...props}
       >
         <div className="relative mt-0.5">
-          <Icon className="size-4" />
+          <Icon className={cn("size-4", iconClassName)} />
           <div className="-mx-px absolute top-7 bottom-0 left-1/2 w-px bg-border" />
         </div>
         <div className="flex-1 space-y-2 overflow-hidden">

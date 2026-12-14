@@ -12,7 +12,7 @@ import {
 import { cn } from "@/cn";
 import { ChevronRight, CircleCheck, LoaderCircle, type LucideIcon } from "lucide-react";
 import type { ComponentProps, ReactNode } from "react";
-import { createContext, memo, useContext, useEffect, useState } from "react";
+import { createContext, memo, useContext, useEffect, useRef, useState } from "react";
 import { MessageResponse } from "./message";
 
 type ReasoningContextValue = {
@@ -143,7 +143,7 @@ export const ReasoningTrigger = memo(
       >
         {children ?? (
           <>
-            <Icon className="size-4 shrink-0" />
+            <Icon className={cn("size-4 shrink-0", isStreaming && "animate-spin")} />
             {getThinkingMessage(isStreaming, duration)}
             <ChevronRight
               className={cn(
@@ -165,18 +165,29 @@ export type ReasoningContentProps = ComponentProps<
 };
 
 export const ReasoningContent = memo(
-  ({ className, children, ...props }: ReasoningContentProps) => (
-    <CollapsibleContent
-      className={cn(
-        "mt-4 text-sm",
-        "data-[state=closed]:fade-out-0 data-[state=closed]:slide-out-to-top-2 data-[state=open]:slide-in-from-top-2 text-muted-foreground outline-none data-[state=closed]:animate-out data-[state=open]:animate-in",
-        className
-      )}
-      {...props}
-    >
-      <MessageResponse>{children}</MessageResponse>
-    </CollapsibleContent>
-  )
+  ({ className, children, ...props }: ReasoningContentProps) => {
+    const { isStreaming } = useReasoning();
+    const content = useRef<HTMLDivElement>(null);
+
+    useEffect(() => {
+      const pane = content.current;
+      if (isStreaming && pane) pane.scrollTop = pane.scrollHeight;
+    }, [children, isStreaming]);
+
+    return (
+      <CollapsibleContent
+        ref={content}
+        className={cn(
+          "mt-4 text-sm",
+          "data-[state=closed]:fade-out-0 data-[state=closed]:slide-out-to-top-2 data-[state=open]:slide-in-from-top-2 text-muted-foreground outline-none data-[state=closed]:animate-out data-[state=open]:animate-in",
+          className
+        )}
+        {...props}
+      >
+        <MessageResponse>{children}</MessageResponse>
+      </CollapsibleContent>
+    );
+  }
 );
 
 Reasoning.displayName = "Reasoning";

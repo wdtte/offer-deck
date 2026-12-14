@@ -138,6 +138,7 @@ export function Trace({
       <ChainOfThoughtStep
         key={"tool-" + index}
         icon={Icon}
+        iconClassName={running(call) ? "animate-spin" : undefined}
         status={running(call) ? "active" : "complete"}
         label={
           <TraceCollapsible>
@@ -167,6 +168,7 @@ export function Trace({
       <ChainOfThoughtStep
         key={"reasoning-" + index}
         icon={Dot}
+        iconClassName={part.streaming ? "animate-pulse" : undefined}
         status={part.streaming ? "active" : "complete"}
         label={<ReasoningBlock part={part} />}
       />,
@@ -174,7 +176,11 @@ export function Trace({
   });
   return (
     <ChainOfThought className="max-w-full min-w-0" defaultOpen={active}>
-      <ChainOfThoughtHeader className="w-fit" icon={statusIcon}>
+      <ChainOfThoughtHeader
+        className="w-fit"
+        icon={statusIcon}
+        iconClassName={active ? "animate-spin" : undefined}
+      >
         {active ? "处理中 · " : errors || interrupted || cancelled ? "共 " : "已完成 "}{calls.length} 步
         {errors ? " · " + errors + " 步异常" : interrupted ? " · 推理中断" : cancelled ? " · 已取消" : ""}
       </ChainOfThoughtHeader>

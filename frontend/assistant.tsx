@@ -47,7 +47,7 @@ import {
   InputGroupTextarea,
   InputGroupButton,
 } from "@/components/ui/input-group";
-import { Alert, AlertDescription, AlertAction } from "@/components/ui/alert";
+import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Progress } from "@/components/ui/progress";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -280,7 +280,6 @@ export function Assistant({
   const [mode, setMode] = React.useState<"browse" | "triage">("browse");
   const [handle, setHandle] = React.useState("results");
   const [hint, setHint] = React.useState("");
-  const [notice, setNotice] = React.useState("");
   const [plan, setPlan] = React.useState<Plan | null>(null);
   const [poolRows, setPoolRows] = React.useState<Job[]>([]);
   const [includeIgnored, setIgnored] = React.useState(false);
@@ -354,7 +353,7 @@ export function Assistant({
     setHandle(key);
     setIgnored(!!data.includeIgnored);
     setHint("");
-    setNotice("");
+    toast.dismiss("operation-notice");
     setInsight("");
     setAggregate(null);
     show(data.view === "plan" && !restored ? null : (data.view ?? null));
@@ -584,7 +583,18 @@ export function Assistant({
     });
     const text =
       labels[name === "mark_jobs" ? args.status : name] + " · " + result.changed + " 个岗位";
-    setNotice(name === "undo_last_operation" ? "" : text);
+    if (name === "undo_last_operation") {
+      toast.dismiss("operation-notice");
+    } else {
+      toast.success(text, {
+        id: "operation-notice",
+        duration: 20_000,
+        action: {
+          label: "撤销",
+          onClick: () => manual("undo_last_operation", {}),
+        },
+      });
+    }
     setHint("");
     setInsight("");
     setAggregate(null);
@@ -612,6 +622,7 @@ export function Assistant({
   }
   function send() {
     if (!input.trim()) return;
+    toast.dismiss("operation-notice");
     const history: ModelMessage[] = [...messages, { role: "user", content: input.trim() }];
     const turn = history.length - 1;
     const id = session || crypto.randomUUID();
@@ -1309,21 +1320,6 @@ export function Assistant({
               ref={measureComposer}
               className="pointer-events-none relative z-10 mx-auto mt-auto flex w-full max-w-3xl flex-col gap-3 px-4 pt-4 [&>*]:pointer-events-auto"
             >
-              {notice && (
-                <Alert>
-                  <AlertDescription>{notice}</AlertDescription>
-                  <AlertAction>
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      disabled={!!busy}
-                      onClick={() => manual("undo_last_operation", {})}
-                    >
-                      撤销
-                    </Button>
-                  </AlertAction>
-                </Alert>
-              )}
               {error && (
                 <Alert variant="destructive">
                   <AlertDescription className="max-h-24 overflow-auto break-all">
