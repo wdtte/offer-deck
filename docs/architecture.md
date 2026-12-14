@@ -60,20 +60,43 @@
 
 ## 桌面求职助手
 
-search_jobs 的 action=ignore 正向搜索待忽略岗位，结果页等待用户勾选。ignore_jobs 记录等待及提交，取消不写库。提交仅对勾选 ID 调用 ignore_many，verify_ignored 通过 ignored_ids 逐项回查状态，向模型返回实际变更数、核验数及未忽略数。历史会话不会重放提交。
+[工具设计](tools.md)列出可用工具和交互约定。模型直接选工具，前端由 tool-definitions.ts 生成工具参数，按步骤串行执行。系统提示词在每次发送时替换本地日期、数据库统计、当前视图和求职偏好。恢复旧会话时沿用 assistant_jobs，旧展示模式回退到浏览，不恢复任何未确认操作。
 
-discover_jobs 每轮与 search_jobs 二选一。发现工具和 Tauri discover_jobs 接收 query 和 city，空 query 读取默认推荐页。关键词采集由扩展构造固定 BOSS 列表 URL，单城市按 worker.js 的城市表传码，未指定或未收录城市搜索全国。结果表展示本批可申请岗位，工具回报来源、同步数（含更新）和可申请数。仅 search_jobs 对本地库筛选标题、薪资等条件。每次最多读取 100 条，不滚动翻页。
+桌面通过 Tauri call 的 agent_tool 传 session、name、args。查询工具按会话校验结果集，返回完整摘要行给 UI，前端只把有限摘要、总数与结果集句柄发给模型。result_sets 保存有序 ID，当前结果和候选分别使用 assistant_jobs 的 results、pool。数据库根据 inbox、浏览器沟通和手动后续状态计算当前状态，助手再叠加本会话的 planned、candidate。aggregate_jobs 使用同一过滤范围，在 SQLite 中分组。classify_jobs 读取全局配置，使用 lower(title) GLOB lower(pattern) 确定性匹配。classification_rules 读取设置，save_classification_rules 接收并保存 {"rules":{"include":[],"exclude":[]}} 至 classification_config。空 include 表示不限，排除优先。保留旧表，单套旧规则自动转义并读取，多套旧规则须在编辑器选一套导入或重新配置，避免静默混合。规则不自动发给模型。
 
-单次任务只在内存保留一份，忙时拒绝。通过 /detail_wait 唤醒扩展，POST /discovery 带 once=true 时可返回 ticket、query、city，或 waiting=true 表示等待共享的 15 秒间隔。无任务或旧桌面仍返回持续发现布尔值。旧扩展不带 once，只收到布尔值。POST /discover_done 带 ticket 和 jobs 数组或 error，桌面校验后复用 jobs 事务并返回去重 ID 给助手。45 秒无回执、读取失败或登录验证时保留原结果，过期回执拒绝。页面受阻沿用停止持续发现并保留现场的处理。无数据库迁移。
+### 本地全文检索
+
+search_jobs 支持可选 query 和 sort=relevance。src/agent/fts.rs 统一转换全角 ASCII、大小写和技术词，用 jieba-rs 搜索分词，保留两字词。MATCH 使用双引号包裹各个词，按 OR 连接，整体作为 SQL 参数。jobs_fts 是 SQLite FTS5 表，rowid 与 jobs.id 一致，使用 bm25(jobs_fts,8,5,2,1) 按升序排序，分数相同按岗位 ID 倒序。无 query 时不访问全文表。筛选、结果集范围及排序在数据库执行，UI 保留完整集合，模型只接收限量摘要。分类和分组统计仍按确定性条件执行。
+
+jobs、job_tags、job_state.tags、job_enrichment.tech_tags 的触发器标记 jobs_fts_dirty。同一批次中多次更改同一岗位只索引一次。采集与详情补采、标签编辑、信息提取和撤销在原事务提交前调用 flush，更新失败一起回滚。删除岗位直接清除索引。仅修改 last_seen_at、薪资或备注不触发分词。启动时按 jobs_fts_version 比对分词版本，首次或版本不一致时事务内重建，其他情况只刷新旧版本留下的变更。修改词典、归一化或字段时同步调整 fts.rs 的 VERSION。
+
+### 写入与兼容
+
+job_state 记录手动跟进状态、原因、备注和自定义标签。手动已投与平台发送证据分开，不能再加入待投递。忽略沿用 ignored。job_enrichment 在首次升级及薪资变化时解析月薪 K、薪数，JD 变化清除旧提取字段。apply_plans 和 apply_plan_items 只记录会话排期，不写 deliveries 或 dispatch。新增表和触发器由 schema.sql 幂等创建。旧版不识别新的手动跟进状态，降级后需另行核实已投岗位。
+
+写入由前端生成 request。首次调用在事务中演算并回滚，返回影响行和前后快照，快照仅供本地比对。需要确认时由应用弹窗展示，取消不提交。正式调用携带 commit、expected 和撤销目标 operation，事务内重新计算并比较，冲突回滚。operation_log 保存操作、原因、前后快照及回执，按会话和请求去重。undo_last_operation 仅在现状仍匹配时恢复，不能撤销外部动作。删除会话级联清理结果集、候选、计划与撤销日志，保留岗位的全局状态。保留旧版 session_ignore 和 assistant_receipts 兼容入口。以上操作不暴露给扩展。
+
+发现工具和 Tauri discover_jobs 接收 query 和 city，空 query 读取默认推荐页。关键词采集由扩展构造固定 BOSS 列表 URL，单城市按 worker.js 的城市表传码，未指定或未收录城市搜索全国。结果表展示本批可申请岗位，工具回报来源、同步数（含更新）和可申请数。仅 search_jobs 对本地库筛选标题、薪资等条件。每次最多读取 100 条，不滚动翻页。
+
+单次任务只在内存保留一份，忙时拒绝。通过 /detail_wait 唤醒扩展，POST /discovery 带 once=true 时可返回 ticket、query、city，或 waiting=true 表示等待共享的 15 秒间隔。无任务或旧桌面仍返回持续发现布尔值。旧扩展不带 once，只收到布尔值。POST /discover_done 带 ticket 和 jobs 数组或 error，桌面校验后复用 jobs 事务并返回去重 ID 给助手。45 秒无回执、读取失败或登录验证时保留原结果，过期回执拒绝。页面受阻沿用停止持续发现并保留现场的处理。
 
 桌面聊天使用 agent_stream，接收 messages、tools 和 Tauri Channel。Rust 请求 stream=true，按行转发 SSE，收到 [DONE] 后通过通道发送 null。提前断流报错，保留已显示的文字，不自动重试。前端使用 streamText 消费增量，旧版 agent_chat 仍可调用。
 
-Tauri agent_chat 接收 messages 和 tools，Rust 使用偏好设置请求兼容 OpenAI 的 chat/completions，返回原始 JSON，失败时向界面报错。Vercel AI SDK 最多执行五步。assistant_rows 按 ID 或关键词在 SQLite 查询 new 和 draft 摘要，前端复筛最低月薪。application_plan 复用 ai 逐条生成空白文案，失败可手动补写。SQLite 新增 assistant_sessions。session_list 返回按最近写入排序的 ID 和标题，session_read 按 session 返回 messages 与 traces，session_save 在发送和流结束时写入 history，session_delete 删除指定会话。失败显示错误，恢复会话不重放工具。旧版本忽略新表。
+Tauri agent_chat 接收 messages 和 tools，Rust 使用偏好设置请求兼容 OpenAI 的 chat/completions，返回原始 JSON，失败时向界面报错。Vercel AI SDK 最多执行 16 步。assistant_rows 保留候选读取和旧版接口，搜索按数据库结构化月薪下限筛选。application_plan 复用 ai 逐条生成空白文案，失败可手动补写。
 
+### 对话与执行记录
+
+assistant_sessions 继续保存标题、对话和界面状态。session_list 按最近写入排序。session_save 在发送和流结束时写 history，新版不再嵌套写入工具明细。session_read 从 agent_trace 还原按用户消息下标分组的 traces，保持原返回结构。session_delete 级联删除对应执行记录。恢复会话不重放调用，也不恢复用户授权。
+
+单表 agent_trace 用 session、run_id 和 step 定位一次用户发送及其模型步骤，turn 是该用户消息在 history.messages 中的下标。kind 区分 run、model、tool 和 confirmation。工具与确认通过 call_id 关联。Tauri trace_start 传入上下文、类型、名称、参数和可选调用编号，返回行 ID。trace_finish 按 ID、session、run_id 更新仍在运行的记录，写回结果、错误与耗时。记录失败会报错，写操作结果有疑问时应先核对数据库。operation_log 仍负责撤销和幂等。
+
+agent_stream 可带本地 trace 元数据。Rust 保存实际请求 JSON 和合并后的可见流式输出、调用参数及服务返回的 usage。请求头与本地 trace 字段不进入模型请求体。没有 trace 的旧客户端仍可调用。模型的下一步由 SDK 传递工具回执，跨轮只补充[受限摘要](tools.md#执行记录与模型上下文)。
+
+升级事务按会话和轮次导入旧 history.traces，缺失的时刻、模型输入和用量不补造。旧 JSON 在该会话下次保存后移除。再次启动时把遗留的 running 标记为 interrupted，保留现场供核对。降级后旧版看不到只在新表里的工具明细。
 
 assistant_jobs 按会话、类别和岗位保存候选、候选文案和最近搜索结果。session_jobs 返回 pool、results 和 drafts，session_set_jobs 按 session 和 kind 原子替换 ids，session_draft 按 session 和 id 保存正文，删除会话级联清理。legacy_pool 将旧 localStorage 候选迁入历史候选，成功后移除旧键。切换失败保留原视图并提示。
 
-用户点击加入待投递才逐条 save 和 confirm，失败项保留，成功项无附件、无授权。工具不提供 authorize。扩展协议与数据库结构不变。
+用户点击加入待投递才逐条 save 和 confirm，失败项保留，成功项无附件、无授权。工具不提供 authorize。扩展协议不变。
 
 ## 首页分页
 

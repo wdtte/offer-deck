@@ -4,6 +4,7 @@ if (window.__TAURI_INTERNALS__)
   document.documentElement.classList.add("native-window");
 const labels = {
   all: "全部岗位",
+  applied: "手动已投", replied: "已回复", rejected: "已拒绝",
   new: "待处理",
   draft: "待确认",
   queued: "待投递",
@@ -15,6 +16,7 @@ const labels = {
   ignored: "已忽略",
 };
 const captions = {
+  applied: "手动记录已投递", replied: "已收到回复", rejected: "手动记录的拒绝结果",
   all: "集中查看、筛选并推进所有求职机会",
   new: "刚刚采集，等待查看与判断的岗位",
   draft: "文案已起草，确认后即可进入投递队列",

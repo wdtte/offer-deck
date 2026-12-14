@@ -163,3 +163,20 @@ main:has(.agent-page) > :not(.agent-page) {
 #main-content .candidate-list textarea:is(:hover,:focus) { background:var(--surface); border-color:var(--line-strong); }
 .candidate-list textarea:focus { min-height:100px!important; }
 .candidate-list [role=alert] { color:var(--amber); }
+
+.rule-tools { display:flex; align-items:center; gap:6px; margin-bottom:8px; min-height:32px; }
+.rule-tools label { margin-right:auto; font-weight:600; }
+.rule-tools code { font-weight:400; color:var(--muted-foreground); font-size:12px; }
+#assistant .rule-code {
+  min-height:230px; flex:1; overflow:hidden; border-radius:8px;
+  border:1px solid var(--border); font-size:13px;
+}
+#assistant .rule-code:focus-within { border-color:var(--ring); box-shadow:0 0 0 2px var(--muted); }
+#assistant .rule-code .cm-editor { height:100%; outline:none; }
+#assistant .rule-code .cm-scroller { font-family:Menlo,monospace; line-height:1.7; }
+#assistant .rule-code .cm-content { padding:10px 0; }
+#assistant .rule-code .cm-line { padding:0 10px; }
+#assistant .agent-settings footer [role=alert] { overflow-wrap:anywhere; }
+#assistant .proposal { width: min(620px, 94vw); height: auto; max-height: 80vh; }
+#assistant .proposal article { overflow-wrap: anywhere; }
+#assistant .agent-settings footer [role=alert]:empty { display: none; }

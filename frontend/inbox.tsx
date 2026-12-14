@@ -45,7 +45,7 @@ mount("#pager")(<>
 const navigation = mount(".sidebar nav")
 const table = mount(".list-card")
 const selectionActions = mount("#selection-actions")
-const icons = {all:Inbox,new:Clock,draft:FilePen,queued:Send,sending:Loader,sent:Check,contacted:MessagesSquare,review:AlertCircle,skipped:SkipForward,ignored:Archive}
+const icons = {applied:Check,replied:MessagesSquare,rejected:SkipForward,all:Inbox,new:Clock,draft:FilePen,queued:Send,sending:Loader,sent:Check,contacted:MessagesSquare,review:AlertCircle,skipped:SkipForward,ignored:Archive}
 type Status = keyof typeof icons
 type Job = {id:number,url:string,company:string,title:string,logo?:number,location:string,experience:string,salary:string,status:Status,authorized:boolean,date:string,unavailable?:number}
 type Filters = Record<"location"|"experience"|"detail",string>

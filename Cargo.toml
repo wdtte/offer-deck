@@ -4,7 +4,7 @@ version="0.1.0"
 edition="2021"
 [dependencies]
 tauri="2"
-rusqlite={version="0.32",features=["bundled"]}
+rusqlite={version="0.32",features=["bundled","hooks","limits"]}
 serde_json="1"
 uuid={version="1",features=["v4"]}
 tiny_http="0.12"
@@ -13,5 +13,6 @@ security-framework = "3"
 base64 = "0.22"
 tempfile = "3"
 url = "2"
+jieba-rs = "=0.12.0"
 [build-dependencies]
 tauri-build="2"

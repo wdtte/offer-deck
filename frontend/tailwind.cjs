@@ -1,6 +1,6 @@
 module.exports = {
   content: [
-    "./frontend/{assistant,button,table,textarea}.tsx",
+    "./frontend/{assistant,agent-settings,agent-actions,button,table,textarea}.tsx",
     "./frontend/ai-elements/*.tsx",
   ],
   important: ":is(#assistant, #assistant-toggle, .agent-page)",

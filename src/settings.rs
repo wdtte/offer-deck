@@ -78,46 +78,95 @@ fn connection(db: &Connection) -> Result<(String,String,String,String),Box<dyn s
 }
 
 pub fn chat(db: &Connection, p: V) -> ResultV {
-    Ok(chat_request(db, p, false)?.into_json()?)
+    let mut body = chat_body(&p, false);
+    let (url, model, key) = chat_config(db)?;
+    body["model"] = json!(model);
+    Ok(chat_request(&url, &key, body)?.into_json()?)
 }
 
-fn chat_request(db: &Connection, p: V, stream: bool) -> Result<ureq::Response, Box<dyn std::error::Error>> {
-    let (url,model,_,key) = connection(db)?;
+fn chat_config(db: &Connection) -> Result<(String, String, String), Box<dyn std::error::Error>> {
+    let (url, model, _, key) = connection(db)?;
     if url.is_empty() || model.is_empty() {
         return Err("请先在偏好设置配置模型".into());
     }
-    let mut req = ureq::AgentBuilder::new().redirects(0)
-        .timeout(Duration::from_secs(90)).build()
+    Ok((url, model, key))
+}
+
+fn chat_request(
+    url: &str,
+    key: &str,
+    body: V,
+) -> Result<ureq::Response, Box<dyn std::error::Error>> {
+    let mut req = ureq::AgentBuilder::new()
+        .redirects(0)
+        .timeout(Duration::from_secs(90))
+        .build()
         .post(&format!("{url}/chat/completions"));
     if !key.is_empty() {
         req = req.set("Authorization", &format!("Bearer {key}"));
     }
-    let mut body = json!({"model":model,"messages":p["messages"]});
-    if p["tools"].is_array() {
-        body["tools"] = p["tools"].clone();
-    }
-    if stream {
-        body["stream"] = true.into();
+    if body["stream"] == true {
         req = req.set("Accept", "text/event-stream");
     }
     Ok(req.send_json(body)?)
 }
 
-pub fn stream_chat(db: &Connection, p: V, channel: tauri::ipc::Channel<Option<String>>) -> ResultV {
-    use std::io::{BufRead, BufReader};
-    let response = chat_request(db, p, true)?;
-    let mut reader = BufReader::new(response.into_reader());
-    let mut line = String::new();
-    while reader.read_line(&mut line)? != 0 {
-        let done = line.trim_end() == "data: [DONE]";
-        channel.send(Some(std::mem::take(&mut line)))?;
-        if done {
-            channel.send(Some("\n".into()))?;
-            channel.send(None)?;
-            return Ok(V::Null);
+fn chat_body(p: &V, stream: bool) -> V {
+    let mut body = json!({"messages":p["messages"]});
+    if p["tools"].is_array() {
+        body["tools"] = p["tools"].clone();
+        if p["tool_choice"].is_object() || p["tool_choice"] == "required" {
+            body["tool_choice"] = p["tool_choice"].clone();
         }
     }
-    Err("模型流提前结束，请检查服务是否支持 SSE".into())
+    if stream {
+        body["stream"] = true.into();
+    }
+    body
+}
+
+pub fn stream_chat(db: &Connection, p: V, channel: tauri::ipc::Channel<Option<String>>) -> ResultV {
+    use std::io::{BufRead, BufReader};
+    let (url, model, key) = chat_config(db)?;
+    let mut body = chat_body(&p, true);
+    body["model"] = json!(model);
+    let mut meta = p["trace"].clone();
+    if meta.is_object() {
+        meta["kind"] = json!("model");
+        meta["name"] = json!(model);
+        meta["input"] = body.clone();
+        meta["id"] = json!(agent::trace::start(db, &meta)?);
+        meta["input"].take();
+    }
+    let mut output = json!({"content":""});
+    let result = (|| -> ResultV {
+        let response = chat_request(&url, &key, body)?;
+        let mut reader = BufReader::new(response.into_reader());
+        let mut line = String::new();
+        while reader.read_line(&mut line)? != 0 {
+            if line.trim_end() == "data: [DONE]" {
+                return Ok(V::Null);
+            }
+            agent::trace::collect(&mut output, &line);
+            channel.send(Some(std::mem::take(&mut line)))?;
+        }
+        Err("模型流提前结束，请检查服务是否支持 SSE".into())
+    })();
+    if meta.is_object() {
+        let error = result
+            .as_ref()
+            .err()
+            .map(ToString::to_string)
+            .or_else(|| output["error"].as_str().map(str::to_owned));
+        meta["status"] = json!(if error.is_some() { "error" } else { "ok" });
+        meta["error"] = json!(error);
+        meta["output"] = output;
+        agent::trace::finish(db, &meta)?;
+    }
+    result?;
+    channel.send(Some("data: [DONE]\n\n".into()))?;
+    channel.send(None)?;
+    Ok(V::Null)
 }
 
 pub fn generate(db: &Connection, p: V, analysis: bool) -> ResultV {
@@ -207,4 +256,56 @@ fn local_llm() {
             .unwrap(),
         "生成结果"
     );
+}
+
+#[test]
+fn stream_trace_request_and_failure() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(include_str!("../schema.sql")).unwrap();
+    db.execute(
+        "INSERT INTO assistant_sessions VALUES('s','demo','{}',1)",
+        [],
+    )
+    .unwrap();
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let base = format!("http://{}/v1", server.server_addr());
+    save(&db, &json!({"base":base,"model":"demo","key":"test-only"})).unwrap();
+    let mock = std::thread::spawn(move || {
+        for end in ["data: [DONE]\n\n", ""] {
+            let mut req = server
+                .recv_timeout(Duration::from_secs(8))
+                .unwrap()
+                .unwrap();
+            let body: V = serde_json::from_reader(req.as_reader()).unwrap();
+            assert_eq!(
+                body,
+                json!({"messages":[{"role":"user","content":"查岗位"}],"stream":true,"model":"demo","tools":[]})
+            );
+            let data =
+                json!({"choices":[{"delta":{"content":"查到"}}],"usage":{"total_tokens":22}});
+            req.respond(tiny_http::Response::from_string(format!(
+                "data: {data}\n\n{end}"
+            )))
+            .unwrap();
+        }
+    });
+    for step in [1, 2] {
+        let request = json!({"trace":{"session":"s","run_id":"r","turn":0,"step":step},"messages":[{"role":"user","content":"查岗位"}],"tools":[]});
+        let result = stream_chat(&db, request, tauri::ipc::Channel::new(|_| Ok(())));
+        assert_eq!(result.is_ok(), step == 1);
+        let (status, input, output, error): (String, String, String, Option<String>) = db
+            .query_row(
+                "SELECT status,input,output,error FROM agent_trace WHERE kind='model' AND step=?",
+                [step],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(status, if step == 1 { "ok" } else { "error" });
+        assert_eq!(error.is_some(), step == 2);
+        assert!(!input.contains("test-only"));
+        let output: V = serde_json::from_str(&output).unwrap();
+        assert_eq!(output["content"], "查到");
+        assert_eq!(output["usage"]["total_tokens"], 22);
+    }
+    mock.join().unwrap();
 }

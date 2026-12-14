@@ -1,3 +1,4 @@
+mod agent;
 mod settings;
 mod lookup;
 mod inbox;
@@ -74,6 +75,9 @@ fn run(app: &App, op: &str, p: V) -> ResultV {
     let s = |k: &str| p[k].as_str().unwrap_or("").trim();
     let exec = |sql: &str| db.execute(sql, [id]);
     let n=match op{
+ "classification_rules"=>return agent::rules::load(&db),
+ "save_classification_rules"=>return agent::rules::save(&db,&p),
+ "agent_tool"=>return agent::run(&db,&p),
  "logo"=>return logos::read(&db,id),
  "settings"=>return settings::read(&db),
  "configure"=>return settings::save(&db,&p),
@@ -101,6 +105,9 @@ fn run(app: &App, op: &str, p: V) -> ResultV {
      ("legacy","pool")
    }else{(s("session"),s("kind"))};
    let ids=p["ids"].as_array().ok_or("缺少岗位列表")?;
+   if kind=="results" && matches!(s("mode"), "search"|"plan"|"ignore") {
+     db.execute("UPDATE assistant_sessions SET history=json_set(history,'$.mode',?,'$.view','results') WHERE id=?",params![s("mode"),session])?;
+   }
    let values=serde_json::to_string(ids)?;
    db.execute("DELETE FROM assistant_jobs WHERE session=? AND kind=? AND job NOT IN (SELECT value FROM json_each(?))",params![session,kind,values])?;
    db.execute("INSERT OR IGNORE INTO assistant_jobs(session,kind,job) SELECT ?,?,id FROM jobs WHERE id IN (SELECT value FROM json_each(?))",params![session,kind,values])?;
@@ -108,10 +115,9 @@ fn run(app: &App, op: &str, p: V) -> ResultV {
    return Ok(V::Null)
  },
  "session_draft"=>db.execute("UPDATE assistant_jobs SET draft=? WHERE session=? AND kind='pool' AND job=?",params![p["body"].as_str().ok_or("缺少文案")?,s("session"),id])?,
- "session_read"=>{
-   let data:String=db.query_row("SELECT history FROM assistant_sessions WHERE id=?",[s("session")],|r|r.get(0))?;
-   return Ok(serde_json::from_str(&data)?)
- },
+ "session_read"=>return agent::trace::read(&db,s("session")),
+ "trace_start"=>return Ok(json!(agent::trace::start(&db,&p)?)),
+ "trace_finish"=>return agent::trace::finish(&db,&p),
  "session_save"=>{
    if s("session").is_empty() || !p["history"]["messages"].is_array(){return Err("无效会话".into())}
    db.execute("INSERT INTO assistant_sessions VALUES(?,?,?,(SELECT coalesce(max(updated),0)+1 FROM assistant_sessions)) ON CONFLICT(id) DO UPDATE SET history=excluded.history,updated=excluded.updated",
@@ -122,9 +128,9 @@ fn run(app: &App, op: &str, p: V) -> ResultV {
  "agent_chat"=>return settings::chat(&db,p),
  "ai"|"analysis"=>return settings::generate(&db,p,op=="analysis"),
  "info"=>return Ok(json!({"key":app.key,"path":app.path})),
- "inbox_page"|"inbox_ids"|"assistant_rows"=>return inbox::query(&db,op,&p),
+ "inbox_page"|"inbox_ids"|"assistant_rows"|"explore_jobs"=>return inbox::query(&db,op,&p),
  "list"|"job_detail"=>{
- let mut q=db.prepare("SELECT json_object('id',id,'tags',(SELECT json_group_array(tag) FROM job_tags WHERE job_id=inbox.id),'unavailable',EXISTS(SELECT 1 FROM detail_requests WHERE job_id=inbox.id AND result='unavailable'),'title',title,'company',company,'salary',salary,'location',location,'experience',experience,'description',description,'url',url,'date',collected_at,'body',body,'browserSeen',ba.first_seen,'resumeSeen',ba.resume_seen,'appSent',case when status='sent' then (select finished_at from deliveries where id=inbox.task) end,'status',case when ba.resume_seen is not null and status not in ('sending','review','sent') then 'sent' when contacted=1 and status in ('new','draft') then 'contacted' else status end,'contacted',contacted,'analysis',analysis,'task',task,'attachment',(select filename from dispatch where dispatch.task=inbox.task),'authorized',(select authorized_until>unixepoch() from dispatch where dispatch.task=inbox.task),'confirmed',confirmed_body,'result',result_detail,'ready',recruiter_key IS NOT NULL) FROM inbox LEFT JOIN job_extra e ON e.job_id=inbox.id LEFT JOIN browser_activity ba ON ba.job_id=inbox.id WHERE inbox.id=?1 OR ?1 IS NULL ORDER BY id DESC")?;
+ let mut q=db.prepare("SELECT json_object('id',id,'tags',(SELECT json_group_array(tag) FROM job_tags WHERE job_id=inbox.id),'unavailable',EXISTS(SELECT 1 FROM detail_requests WHERE job_id=inbox.id AND result='unavailable'),'title',title,'company',company,'salary',salary,'location',location,'experience',experience,'description',description,'url',url,'date',collected_at,'body',body,'browserSeen',ba.first_seen,'resumeSeen',ba.resume_seen,'appSent',case when status='sent' then (select finished_at from deliveries where id=inbox.task) end,'status',case when ba.resume_seen is not null and status not in ('sending','review','sent') then 'sent' when contacted=1 and status in ('new','draft') then 'contacted' when status in ('new','draft') then coalesce((select nullif(status,'new') from job_state where job_id=inbox.id),status) else status end,'contacted',contacted,'analysis',analysis,'task',task,'attachment',(select filename from dispatch where dispatch.task=inbox.task),'authorized',(select authorized_until>unixepoch() from dispatch where dispatch.task=inbox.task),'confirmed',confirmed_body,'result',result_detail,'ready',recruiter_key IS NOT NULL) FROM inbox LEFT JOIN job_extra e ON e.job_id=inbox.id LEFT JOIN browser_activity ba ON ba.job_id=inbox.id WHERE inbox.id=?1 OR ?1 IS NULL ORDER BY id DESC")?;
  let mut rows=vec![];
  for row in q.query_map([(op=="job_detail").then_some(id)],|r|r.get::<_,String>(0))?{rows.push(serde_json::from_str::<V>(&row?)?)}
  if op=="job_detail" {return rows.pop().ok_or_else(||"岗位不存在".into())}
@@ -152,6 +158,7 @@ fn run(app: &App, op: &str, p: V) -> ResultV {
  }
  if !f("title").is_empty(){
  db.execute("INSERT INTO jobs(job_key,url,title,company,salary,location,experience,description,recruiter_key) VALUES(?,?,?,?,?,?,?,?,nullif(?,'')) ON CONFLICT(platform,job_key) DO UPDATE SET last_seen_at=CURRENT_TIMESTAMP,title=excluded.title,company=coalesce(nullif(excluded.company,''),company),salary=coalesce(nullif(excluded.salary,''),salary),location=coalesce(nullif(excluded.location,''),location),experience=coalesce(nullif(excluded.experience,''),experience),description=coalesce(nullif(excluded.description,''),description),recruiter_key=coalesce(excluded.recruiter_key,recruiter_key)",params![key,format!("https://www.zhipin.com/job_detail/{key}.html"),f("title"),f("company"),f("salary"),f("location"),f("experience"),f("description"),f("boss")])?;
+ agent::salary(&db,Some(key))?;
  if op=="lookup_jobs" {
    ids.insert(db.query_row("SELECT id FROM jobs WHERE platform='boss' AND job_key=?",[key],|r|r.get(0))?);
  }
@@ -181,6 +188,7 @@ fn run(app: &App, op: &str, p: V) -> ResultV {
  if contact { db.execute("UPDATE deliveries SET state='cancelled' WHERE job_id=(SELECT id FROM jobs WHERE platform='boss' AND job_key=?) AND state='queued'",[key])?; }
  }
  }
+ agent::fts::flush(&tx)?;
  tx.commit()?;
  if op=="lookup_jobs" { return Ok(json!(ids)); }
  1
@@ -222,7 +230,7 @@ fn run(app: &App, op: &str, p: V) -> ResultV {
  "confirm"=>{
  let tx=db.unchecked_transaction()?;
  let attach=p["attach"]==true;
- let n=db.execute("INSERT INTO deliveries(account_key,job_id,recruiter_key,confirmed_body) SELECT 'local',id,recruiter_key,body FROM inbox WHERE id=? AND status='draft' AND body=? AND recruiter_key IS NOT NULL AND NOT EXISTS(SELECT 1 FROM job_extra WHERE job_id=? AND contacted=1)",params![id,s("body"),id])?;
+ let n=db.execute("INSERT INTO deliveries(account_key,job_id,recruiter_key,confirmed_body) SELECT 'local',id,recruiter_key,body FROM inbox WHERE id=? AND status='draft' AND NOT EXISTS(SELECT 1 FROM job_state WHERE job_id=inbox.id AND status!='new') AND body=? AND recruiter_key IS NOT NULL AND NOT EXISTS(SELECT 1 FROM job_extra WHERE job_id=? AND contacted=1)",params![id,s("body"),id])?;
  if n==0{return Err("无法加入待投递，请核对沟通状态和草稿".into())}
  db.execute("INSERT INTO dispatch(task,title,company,image,filename) SELECT ?,title,company,iif(?,image,''),iif(?,filename,'') FROM jobs,preferences WHERE jobs.id=? AND (?=0 OR image!='')",params![db.last_insert_rowid(),attach,attach,id,attach]).and_then(|n|if n==1{Ok(n)}else{Err(rusqlite::Error::QueryReturnedNoRows)})?;
  tx.commit()?;1
@@ -234,18 +242,43 @@ fn run(app: &App, op: &str, p: V) -> ResultV {
    let ids=q.query_map([p["ids"].to_string()],|r|r.get::<_,i64>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
    return Ok(json!(ids))
  },
- "ignore"|"ignore_many"=>{
+ "ignore"|"ignore_many"|"session_ignore"=>{
+   let receipt = params![s("session"),s("request")];
+   let tx = if op=="session_ignore" {
+     if s("request").is_empty() || s("session").is_empty() {return Err("缺少确认标识".into())}
+     let tx=db.unchecked_transaction()?;
+     let mut q=db.prepare("SELECT result FROM assistant_receipts WHERE session=? AND request=?")?;
+     if let Some(result)=q.query_map(receipt,|r|r.get::<_,String>(0))?.next() {
+       return Ok(serde_json::from_str(&result?)?)
+     }
+     Some(tx)
+   } else {None};
    let ids = if op=="ignore" { json!([id]) } else { p["ids"].clone() };
    if !ids.as_array().is_some_and(|items| !items.is_empty() && items.iter().all(V::is_i64)) {
      return Err("请选择岗位".into());
+   }
+   let values=ids.to_string();
+   if tx.is_some() {
+     let count:i64=db.query_row("SELECT count(*) FROM assistant_jobs WHERE session=? AND kind='results' AND job IN (SELECT value FROM json_each(?))",params![s("session"),values],|r|r.get(0))?;
+     if count as usize != ids.as_array().unwrap().len(){return Err("确认项重复或不属于当前结果".into())}
    }
    let changed = db.execute(
      "INSERT OR IGNORE INTO ignored(job_id)
       SELECT id FROM inbox WHERE id IN (SELECT value FROM json_each(?))
       AND status IN ('new','draft')
       AND NOT EXISTS(SELECT 1 FROM job_extra WHERE job_id=inbox.id AND contacted=1)
+      AND NOT EXISTS(SELECT 1 FROM job_state WHERE job_id=inbox.id AND status!='new')
       AND NOT EXISTS(SELECT 1 FROM browser_activity WHERE job_id=inbox.id AND resume_seen IS NOT NULL)",
      [ids.to_string()])?;
+   if let Some(tx)=tx {
+     let mut q=db.prepare("SELECT id FROM inbox WHERE status='ignored' AND id IN (SELECT value FROM json_each(?)) ORDER BY id")?;
+     let verified=q.query_map([values],|r|r.get::<_,i64>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+     db.execute("DELETE FROM assistant_jobs WHERE session=? AND job IN (SELECT value FROM json_each(?))",params![s("session"),json!(verified).to_string()])?;
+     let result=json!({"changed":changed,"verified":verified});
+     db.execute("INSERT INTO assistant_receipts(session,request,result) VALUES(?,?,?)",params![s("session"),s("request"),result.to_string()])?;
+     tx.commit()?;
+     return Ok(result)
+   }
    if op=="ignore_many" {return Ok(json!(changed))}
    changed
  },
@@ -319,6 +352,7 @@ fn main() {
  let db=Connection::open(&app.path)?;
  db.execute_batch(include_str!("../schema.sql"))?;
  let _=db.execute("ALTER TABLE jobs ADD COLUMN experience TEXT",[]);
+ {let upgrade=db.unchecked_transaction()?;agent::salary(&db,None)?;agent::fts::upgrade(&upgrade)?;agent::trace::upgrade(&upgrade)?;upgrade.commit()?;}
  db.execute("INSERT OR IGNORE INTO dispatch(task,title,company,image,filename) SELECT t.id,j.title,j.company,'','' FROM deliveries t JOIN jobs j ON t.job_id=j.id WHERE t.state='queued'",[])?;
  db.execute("UPDATE dispatch SET authorized_until=0",[])?;
  db.execute("UPDATE deliveries SET state='review',result_detail='应用重启，请核实发送结果' WHERE state='sending'",[])?;
@@ -496,4 +530,28 @@ fn workflow() {
     assert!(synced[0]["task"].is_null());
     assert!(run(&app, "confirm", q).is_err());
     fs::remove_file(app.path).unwrap();
+}
+
+#[test]
+fn confirmed_ignore_replay() {
+    let app = App { path: std::env::temp_dir().join(uuid::Uuid::new_v4().to_string()), key:String::new() };
+    Connection::open(&app.path).unwrap().execute_batch(include_str!("../schema.sql")).unwrap();
+    let call = |op,p| run(&app,op,p).unwrap();
+    call("jobs",json!([{"key":"a","title":"A"},{"key":"b","title":"B"},{"key":"c","title":"C","contacted":true}]));
+    for session in ["a","b"] {
+        call("session_save",json!({"session":session,"title":"test","history":{"messages":[]}}));
+    }
+    for kind in ["results","pool"] {
+        call("session_set_jobs",json!({"session":"a","kind":kind,"ids":[1,3]}));
+    }
+    let request=json!({"session":"a","request":"one","ids":[1,3]});
+    assert!(run(&app,"session_ignore",json!({"session":"a","request":"one","ids":[1,2]})).is_err());
+    let receipt=call("session_ignore",request.clone());
+    assert_eq!(receipt,json!({"changed":1,"verified":[1]}));
+    assert!(run(&app,"session_ignore",json!({"session":"b","request":"one","ids":[1]})).is_err());
+    call("restore",json!({"id":1}));
+    assert_eq!(call("session_ignore",request),receipt);
+    assert_eq!(call("ignored_ids",json!({"ids":[1,2,3]})),json!([]));
+    assert_eq!(call("session_jobs",json!({"session":"a"})),json!({"pool":[3],"results":[3],"drafts":{}}));
+    std::fs::remove_file(app.path).unwrap();
 }

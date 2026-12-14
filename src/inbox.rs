@@ -12,9 +12,10 @@ pub fn version(app: &App) -> ResultV {
     Ok(json!(n))
 }
 
-const BASE:&str="WITH base AS NOT MATERIALIZED (
+pub(super) const BASE:&str="WITH base AS NOT MATERIALIZED (
  SELECT i.*, CASE WHEN ba.resume_seen IS NOT NULL AND status NOT IN ('sending','review','sent') THEN 'sent'
- WHEN contacted=1 AND status IN ('new','draft') THEN 'contacted' ELSE status END AS state,
+ WHEN contacted=1 AND status IN ('new','draft') THEN 'contacted'
+ WHEN status IN ('new','draft') THEN coalesce((SELECT nullif(status,'new') FROM job_state WHERE job_id=i.id),status) ELSE status END AS state,
  coalesce(nullif(trim(location),''),'待补全') city,
  coalesce(nullif(trim(experience),''),'待补全') exp,
  coalesce(trim(description),'')<>'' has_jd,
@@ -33,7 +34,7 @@ const FILTER:&str=", scoped AS NOT MATERIALIZED (
  (SELECT group_concat(tag,' ') FROM job_tags WHERE job_id=scoped.id))),lower(?5))>0)
 ) ";
 
-fn records(mut stmt: rusqlite::Statement, args: impl rusqlite::Params) -> ResultV {
+pub(super) fn records(mut stmt: rusqlite::Statement, args: impl rusqlite::Params) -> ResultV {
     let mut out = vec![];
     for item in stmt.query_map(args, |r| r.get::<_, String>(0))? {
         out.push(serde_json::from_str::<V>(&item?)?);
@@ -43,6 +44,33 @@ fn records(mut stmt: rusqlite::Statement, args: impl rusqlite::Params) -> Result
 
 pub fn query(db: &Connection, op: &str, p: &V) -> ResultV {
     let tx = db.unchecked_transaction()?;
+    if op == "explore_jobs" {
+        let session = p["session"].as_str().ok_or("缺少会话")?;
+        let kind = p["kind"].as_str().ok_or("缺少结果类型")?;
+        let keyword = p["keyword"].as_str().unwrap_or("").trim();
+        let page = p["page"].as_i64().unwrap_or(1).clamp(1, 100000);
+        let scope = format!("{BASE}, hits AS (
+            SELECT b.* FROM base b JOIN assistant_jobs a ON a.job=b.id
+            WHERE a.session=?1 AND a.kind=?2 AND b.state IN ('new','draft')
+            AND (instr(lower(b.title),lower(?3)) OR instr(lower(b.company),lower(?3))
+              OR EXISTS(SELECT 1 FROM job_tags t WHERE t.job_id=b.id AND instr(lower(t.tag),lower(?3))))
+        )");
+        let total: i64 = tx.query_row(&format!("{scope} SELECT count(*) FROM hits"),
+            params![session,kind,keyword], |row| row.get(0))?;
+        let fields = if p["view"] == "tags" {
+            "SELECT json_array(substr(t.tag,1,40),count(*)) FROM hits h JOIN job_tags t ON t.job_id=h.id
+             GROUP BY t.tag ORDER BY count(*) DESC,t.tag"
+        } else {
+            "SELECT json_array(id,substr(title,1,64),substr(company,1,40),location,salary)
+             FROM hits ORDER BY id DESC"
+        };
+        let mut items = records(tx.prepare(&format!("{scope} {fields} LIMIT 11 OFFSET ?4"))?,
+            params![session,kind,keyword,(page-1)*10])?;
+        let rows = items.as_array_mut().unwrap();
+        let more = rows.len()>10;
+        rows.truncate(10);
+        return Ok(json!({"total":total,"items":items,"more":more}))
+    }
     if op == "assistant_rows" {
         let sql=format!("{BASE} SELECT json_object('id',id,'title',title,'company',company,'location',location,
           'experience',experience,'salary',salary,'body',body,'ready',recruiter_key IS NOT NULL,'url',url)
@@ -168,4 +196,33 @@ fn pages() {
     call("ignore", json!({"id":1}));
     assert_eq!(call("inbox_page", json!({"q":"sql"}))["count"], 0);
     assert_eq!(call("inbox_page", json!({"folder":"ignored"}))["count"], 1);
+}
+
+#[test]
+fn explore_saved_results() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = App { path: dir.path().join("test.db"), key: String::new() };
+    Connection::open(&app.path).unwrap().execute_batch(include_str!("../schema.sql")).unwrap();
+    let call = |op,p| run(&app,op,p).unwrap();
+    let ids: Vec<_> = (1..=322).collect();
+    let jobs: Vec<_> = ids.iter().map(|i| json!({
+        "key":i.to_string(),"title":format!("岗位{i}"),"tags":["教育"],"description":"不应回传"
+    })).collect();
+    call("jobs",json!(jobs));
+    call("session_save",json!({"session":"a","history":{"messages":[]}}));
+    call("session_set_jobs",json!({"session":"a","kind":"results","ids":ids,"mode":"ignore"}));
+    let mut args = json!({"session":"a","kind":"results","view":"rows","page":1});
+    let page = call("explore_jobs",args.clone());
+    assert_eq!(page["total"],322);
+    assert_eq!(page["items"].as_array().unwrap().len(),10);
+    assert_eq!(page["more"],true);
+    assert!(!page.to_string().contains("不应回传"));
+    args["page"]=json!(33);
+    assert_eq!(call("explore_jobs",args.clone())["items"].as_array().unwrap().len(),2);
+    args["page"]=json!(1);
+    args["view"]=json!("tags");
+    args["keyword"]=json!("教育");
+    assert_eq!(call("explore_jobs",args.clone())["items"],json!([["教育",322]]));
+    args["session"]=json!("other");
+    assert_eq!(call("explore_jobs",args)["total"],0);
 }
