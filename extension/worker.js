@@ -104,6 +104,25 @@ async function logDetail(start, batch, diagnostic, item, failure) {
   await store.set({detailLog:[entry, ...detailLog.slice(0,99)]});
 }
 const listUrl = "https://www.zhipin.com/web/geek/job";
+function lookupUrl({query,city}) {
+  if (!query) return listUrl;
+  const url = new URL(listUrl);
+  const codes = new Map(Object.entries({
+    北京:101010100,上海:101020100,天津:101030100,重庆:101040100,
+    广州:101280100,深圳:101280600,杭州:101210100,南京:101190100,
+    成都:101270100,武汉:101200100,苏州:101190400,西安:101110100,
+    长沙:101250100,合肥:101220100,厦门:101230200,郑州:101180100,
+  }));
+  url.searchParams.set("query",query);
+  url.searchParams.set("city",codes.get(city.replace(/市$/,"")) || "100010000");
+  return url.href;
+}
+function sameSearch(actual, expected) {
+  if (!matchesPage(actual,listUrl)) return false;
+  const a = new URL(actual).searchParams, b = new URL(expected).searchParams;
+  return (a.get("query") || "") === (b.get("query") || "") &&
+    (!b.has("city") || a.get("city") === b.get("city"));
+}
 const slots = {};
 const matchesPage = (url, expected) => expected === listUrl
   ? /^https:\/\/www\.zhipin\.com\/web\/geek\/jobs?\/?(?:[?#]|$)/.test(url)
@@ -121,7 +140,7 @@ chrome.webRequest.onHeadersReceived.addListener(event => {
 async function owned(slot) {
   const tab = await chrome.tabs.get(slot.id).catch(()=>null);
   return tab && tab.windowId === slot.windowId &&
-    matchesPage(tab.url,slot.url) && (!tab.pendingUrl || matchesPage(tab.pendingUrl,slot.url));
+    slot.matches(tab.url,slot.url) && (!tab.pendingUrl || slot.matches(tab.pendingUrl,slot.url));
 }
 async function release(kind, keep = false) {
   const slot = slots[kind];
@@ -141,6 +160,7 @@ async function navigate(kind, url) {
     throw Error("page changed");
   }
   slot.url = url;
+  slot.matches = kind === "lookup" || kind === "list" ? sameSearch : matchesPage;
   slot.http = null;
   await chrome.tabs.update(slot.id,{url});
   return slot;
@@ -149,11 +169,12 @@ function blocked(reason, http) {
   return {blocked:true,diagnostic:{reason,http,redirected:reason==="redirect"}};
 }
 async function rendered(kind, url) {
-  const list = kind === "list";
+  const once = kind === "lookup";
+  const list = kind === "list" || once;
   if (!list && !/^https:\/\/www\.zhipin\.com\/job_detail\/[\w-]+\.html$/.test(url))
     return blocked("redirect");
   try {
-    const slot = list && slots.list || await navigate(kind,url);
+    const slot = kind === "list" && slots.list || await navigate(kind,url);
     let partial;
     for (let i=0;i<24;i++) {
       await sleep(500);
@@ -161,7 +182,7 @@ async function rendered(kind, url) {
       const tab = await chrome.tabs.get(slot.id);
       if (tab.windowId !== slot.windowId) return blocked("page");
       if (tab.pendingUrl || tab.status !== "complete") continue;
-      if (!matchesPage(tab.url,url)) {
+      if (!slot.matches(tab.url,url)) {
         const path = tab.url && new URL(tab.url).pathname || "";
         return blocked(/login|passport/.test(path) ? "login" :
           /verify|captcha|security/.test(path) ? "verify" : "redirect",slot.http);
@@ -169,10 +190,13 @@ async function rendered(kind, url) {
       if (!list && [404,410].includes(slot.http))
         return {unavailable:true,diagnostic:{reason:"unavailable",http:slot.http}};
       if (slot.http >= 400) return blocked("http",slot.http);
-      const item = await chrome.tabs.sendMessage(slot.id,list ? {scan:true} : {renderedDetail:url})
+      const item = await chrome.tabs.sendMessage(slot.id,list ? {scan:true,once} : {renderedDetail:url})
         .catch(()=>null);
       if (item?.blocked) return blocked(item.diagnostic.reason,slot.http);
-      if (list && item?.scanned) return item;
+      if (list && item?.scanned && (!once || Array.isArray(item.jobs))) {
+        if (once && (slot.denied || !await owned(slot))) return blocked("page");
+        return item;
+      }
       if (!list && item?.title) {
         if (!url.endsWith("/"+item.key+".html")) return blocked("redirect");
         partial = {...item,diagnostic:{reason:"read",http:slot.http}};
@@ -195,13 +219,26 @@ async function listenDetails() {
   try {
     if (!(await store.get("token")).token) return;
     while (!reloading) {
-      const active = await api("discovery");
-      if (!active) await release("list");
       const {detailAfter = 0} = await store.get("detailAfter");
       if (detailAfter > Date.now()) {
         await sleep(Math.min(1000,detailAfter-Date.now()));
         continue;
       }
+      const active = await api("discovery",{once:true});
+      if (active?.waiting) {
+        await sleep(1000);
+        continue;
+      }
+      if (active?.ticket) {
+        const result = await rendered("lookup",lookupUrl(active));
+        if (result.blocked) await halt("lookup");
+        else await release("lookup");
+        await api("discover_done",{
+          ticket:active.ticket, jobs:result.jobs, error:result.diagnostic?.reason
+        });
+        continue;
+      }
+      if (!active) await release("list");
       const task = await api("detail", {manualOnly:true, receipts:true});
       const url = task?.url || task;
       if (!url) {

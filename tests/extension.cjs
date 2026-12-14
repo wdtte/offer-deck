@@ -93,6 +93,9 @@ assert.equal(parser(detailDoc("继续沟通"),job.url).contacted,true)
 assert.equal(parser(detailDoc("立即沟通"),job.url).contacted,false)
 assert.equal(parser(detailDoc("未知"),job.url).contacted,undefined)
 assert.equal(parser(detailDoc("未知"),job.url).description,"完整 JD")
+const skillDoc = detailDoc("未知")
+skillDoc.querySelectorAll=q=>q.includes("job-keyword-list")?["C++"," SQL Server ","C++"].map(textContent=>({textContent})):[]
+assert.deepEqual(Array.from(parser(skillDoc,job.url).tags),["C++","SQL Server"])
 const page = detailDoc("已沟通")
 page.querySelectorAll = () => ["学历不限","3-5年"].map(textContent => ({textContent}))
 const query = page.querySelector
@@ -106,8 +109,9 @@ let captured
 vm.runInNewContext(hook.slice(0,hook.indexOf("const send =")) +
   "capture(payload)", {window:{postMessage:m=>captured=m.jobs[0]},location:{},
   payload:{zpData:{jobDetail:{brandComInfo:{brandLogo:"//img.bosszhipin.com/acme.png"},jobInfo:{encryptId:"j",jobName:"开发",experience:103,
-    experienceDesc:"5年以上",salary:"30-40K",jobDescription:"岗位说明"},bossInfo:{hasChat:true}}}}})
+    skills:["Golang","Redis"],experienceDesc:"5年以上",salary:"30-40K",jobDescription:"岗位说明"},bossInfo:{hasChat:true}}}}})
 assert.equal(captured.description,"岗位说明")
+assert.deepEqual(Array.from(captured.tags),["Golang","Redis"])
 assert.equal(captured.logo,"//img.bosszhipin.com/acme.png")
 assert.equal(captured.salary,"30-40K")
 assert.equal(captured.experience,"5年以上")
@@ -122,12 +126,31 @@ async function checkDiagnostics() {
       update:async(id,{url})=>{tab={id,url,status:"complete",windowId:7};headers({tabId:id,type:"main_frame",statusCode:responseCode})},
       get:async()=>tab,
       remove:async()=>{removed++},
-      sendMessage:async(id,m)=>m.scan ? {scanned:true} : {key:mismatch?"wrong":"j",title:"title",description:"JD",company,location:"B",experience:"C",salary:"D"}
+      sendMessage:async(id,m)=>m.once ? {scanned:true,jobs:[{key:"fresh",title:"C++"}]} :
+        m.scan ? {scanned:true} : {key:mismatch?"wrong":"j",title:"title",description:"JD",company,location:"B",experience:"C",salary:"D"}
     },
     webRequest:{onHeadersReceived:{addListener:fn=>headers=fn}}
   };
   const workspace = vm.runInNewContext(source.slice(source.indexOf("const listUrl ="),source.indexOf("async function halt("))+
-    ";({rendered,release,listUrl})",{chrome,URL,sleep:async()=>{waits++}});
+    ";({rendered,release,listUrl,lookupUrl,sameSearch})",{chrome,URL,sleep:async()=>{waits++}});
+  assert.equal(workspace.lookupUrl({query:""}),workspace.listUrl);
+  const query="C++ &city=123";
+  const url=workspace.lookupUrl({query,city:"上海市"});
+  assert.equal(new URL(url).searchParams.get("query"),query);
+  assert.equal(new URL(url).searchParams.get("city"),"101020100");
+  assert.equal(workspace.sameSearch(workspace.listUrl,url),false);
+  assert.equal(workspace.sameSearch(url,workspace.listUrl),false);
+  assert.equal(workspace.sameSearch(url.replace("101020100","101010100"),url),false);
+  assert.equal((await workspace.rendered("lookup",url)).jobs[0].key,"fresh");
+  await workspace.release("lookup");
+  assert.equal(removed,1);
+  created=removed=0;
+  await workspace.rendered("list",workspace.listUrl);
+  tab.url=url;
+  assert.equal((await workspace.rendered("list",workspace.listUrl)).diagnostic.reason,"redirect");
+  await workspace.release("list");
+  assert.equal(removed,0);
+  created=0;
   const read=()=>workspace.rendered("detail",job.url);
   assert.equal((await read()).diagnostic.reason,"read");
   assert.equal((await read()).key,"j");

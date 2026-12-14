@@ -78,6 +78,10 @@ fn connection(db: &Connection) -> Result<(String,String,String,String),Box<dyn s
 }
 
 pub fn chat(db: &Connection, p: V) -> ResultV {
+    Ok(chat_request(db, p, false)?.into_json()?)
+}
+
+fn chat_request(db: &Connection, p: V, stream: bool) -> Result<ureq::Response, Box<dyn std::error::Error>> {
     let (url,model,_,key) = connection(db)?;
     if url.is_empty() || model.is_empty() {
         return Err("请先在偏好设置配置模型".into());
@@ -92,7 +96,28 @@ pub fn chat(db: &Connection, p: V) -> ResultV {
     if p["tools"].is_array() {
         body["tools"] = p["tools"].clone();
     }
-    Ok(req.send_json(body)?.into_json()?)
+    if stream {
+        body["stream"] = true.into();
+        req = req.set("Accept", "text/event-stream");
+    }
+    Ok(req.send_json(body)?)
+}
+
+pub fn stream_chat(db: &Connection, p: V, channel: tauri::ipc::Channel<Option<String>>) -> ResultV {
+    use std::io::{BufRead, BufReader};
+    let response = chat_request(db, p, true)?;
+    let mut reader = BufReader::new(response.into_reader());
+    let mut line = String::new();
+    while reader.read_line(&mut line)? != 0 {
+        let done = line.trim_end() == "data: [DONE]";
+        channel.send(Some(std::mem::take(&mut line)))?;
+        if done {
+            channel.send(Some("\n".into()))?;
+            channel.send(None)?;
+            return Ok(V::Null);
+        }
+    }
+    Err("模型流提前结束，请检查服务是否支持 SSE".into())
 }
 
 pub fn generate(db: &Connection, p: V, analysis: bool) -> ResultV {

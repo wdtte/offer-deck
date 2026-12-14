@@ -1,6 +1,6 @@
 const found = new Map();
 const companyImages = new Map();
-function record(jobs) {
+function record(jobs, upload = true) {
   const changed = [];
   for (const j of jobs) {
     const company = typeof j.company === "string" ? j.company.trim() : "";
@@ -32,10 +32,12 @@ function record(jobs) {
       }
     if (typeof j.contacted === "boolean")
       item.contacted = item.contacted || j.contacted;
+    if (Array.isArray(j.tags) && j.tags.length)
+      item.tags = [...new Set([...(item.tags || []), ...j.tags])].slice(0,64);
     found.set(j.key, item);
     if (JSON.stringify(item) !== before) changed.push(item);
   }
-  if (changed.length) chrome.runtime.sendMessage({ jobs: changed });
+  if (upload && changed.length) chrome.runtime.sendMessage({ jobs: changed });
 }
 const observed = new Map();
 function syncContacts(jobs) {
@@ -49,6 +51,10 @@ function syncContacts(jobs) {
   if (changes.size) chrome.runtime.sendMessage({jobs: [...changes.values()]});
 }
 let pendingPage = [];
+let leftRecommendations = false;
+function onSearchPage() {
+  return new URLSearchParams(location.search).getAll("query").some(Boolean);
+}
 window.addEventListener("message", (e) => {
   if (
     e.source === window &&
@@ -56,11 +62,18 @@ window.addEventListener("message", (e) => {
     Array.isArray(e.data.jobs)
   ) {
     syncContacts(e.data.jobs);
+    if (location.pathname.startsWith("/web/geek/job") && onSearchPage()) leftRecommendations = true;
     if (location.pathname.startsWith("/web/geek/job"))
       pendingPage = pendingPage.concat(e.data.jobs).slice(-500);
   }
 });
 const key = (url) => url?.match(/job_detail\/([\w-]+)\.html/)?.[1];
+function skillTags(root) {
+  const nodes = root.querySelectorAll(
+    ".job-keyword-list li,.job-keyword-list > span,.job-detail-section .job-tags > *, .job-sec .job-tags > *, .job-detail .job-tags > *, .job-card-footer .tag-list > *, .job-card-footer .tags > *, .job-card-box .job-tags > *"
+  );
+  return [...new Set(Array.from(nodes, node=>node.textContent.trim()).filter(Boolean))];
+}
 const experience = (root) =>
   [
     ...root.querySelectorAll(
@@ -132,8 +145,8 @@ function visibleContacts() {
   else if (link) contacts.push({key:key(link.href), contacted:communication(panel)});
   syncContacts(contacts);
 }
-function scanPage() {
-  record(pendingPage);
+function scanPage(once = false) {
+  record(pendingPage,!once);
   pendingPage = [];
   const jobs = [];
   for (const box of document.querySelectorAll(".company-info,.company-item,.sider-company,.company-info-box,.company-card")) {
@@ -155,6 +168,7 @@ function scanPage() {
       logo: companyLogo(c),
       location: text(".job-area"),
       experience: experience(c),
+      tags: skillTags(c),
     });
   }
   const job = detail(document, location.href);
@@ -165,7 +179,7 @@ function scanPage() {
     const selected = url && detail(panel, url);
     if (selected) jobs.push(selected);
   }
-  record(jobs);
+  record(jobs,!once);
 }
 function detail(doc, url) {
   const title = doc
@@ -187,6 +201,7 @@ function detail(doc, url) {
     company: doc.querySelector(".sider-company .company-info a[title],.sider-company .company-info .company-name,.job-detail-header .company-name")?.textContent.trim(),
     logo: companyLogo(doc.querySelector(".sider-company,.job-company") || doc.querySelector(".job-detail-header") || doc),
     experience: experience(doc),
+    tags: skillTags(doc.querySelector(".job-detail-section,.job-sec,.job-detail") || doc),
     description: (desc?.innerText || desc?.textContent)?.trim(),
     boss:
       btn?.dataset.bossid ||
@@ -204,6 +219,14 @@ chrome.runtime.onMessage.addListener((m, sender, reply) => {
     return reply({blocked:true, diagnostic:{reason:"login"}});
   if (m.scan) {
     if (!/^\/web\/geek\/jobs?\/?$/.test(location.pathname))
+      return reply({blocked:true, diagnostic:{reason:"redirect"}});
+    if (m.once) {
+      scanPage(true);
+      const jobs = [...found.values()].slice(0,100);
+      if (!jobs.length && !document.querySelector(".job-list-empty,.job-empty,.search-job-result .empty")) return reply(null);
+      return reply({scanned:true,jobs});
+    }
+    if (leftRecommendations || onSearchPage())
       return reply({blocked:true, diagnostic:{reason:"redirect"}});
     scanPage();
     const cards = document.querySelectorAll(".job-card-wrapper,.job-card-wrap,.job-card-box,.job-card-container");

@@ -32,7 +32,7 @@ const esc = (x) =>
     .replaceAll("<", "&lt;")
     .replaceAll(">", "&gt;");
 const escAttr = (x) => esc(x).replaceAll('"', "&quot;");
-let rows = [],
+let snapshot, revision, sequence = 0,
   folder = "all",
   timer;
 const drawer = $("#drawer"),
@@ -94,7 +94,7 @@ setSidebar(localStorage.getItem("compact") === "true");
 $("#collapse").onclick = () => setSidebar(!$(".app-shell").classList.contains("compact"));
 function goPage(n) {
   page = n;
-  draw();
+  load(true);
   $(".list-card").scrollTop = 0;
 }
 $("#prev").onclick = () => goPage(page - 1);
@@ -102,45 +102,45 @@ $("#next").onclick = () => goPage(page + 1);
 $("#size").onchange = () => goPage(1);
 $("#pages").onchange = () => goPage(Number($("#pages").value));
 let filters = {location:"",experience:"",detail:""};
+const marked = new Set();
+let ignoring = false;
+function markJobs(ids, checked) {
+  if (ignoring) return;
+  for (const id of ids) checked ? marked.add(id) : marked.delete(id);
+  draw();
+}
+async function ignoreMarked() {
+  if (ignoring || !marked.size) return;
+  const ids = [...marked];
+  ignoring = true;
+  draw();
+  try {
+    const changed = await api("ignore_many", {ids});
+    marked.clear();
+    await load(true);
+    notice("已忽略 " + changed + " 个岗位" + (changed < ids.length ? "，跳过 " + (ids.length-changed) + " 个状态已变化的岗位" : "，可在「已忽略」中恢复"));
+  } finally {
+    ignoring = false;
+    draw();
+  }
+}
 function detailState(row) {
   return row.unavailable ? "不可访问" : needsDetail(row) ? "待补采" : "已补齐";
 }
+function query() {
+  return {folder, filters, q: $("#search").value.trim(), page, size:Number($("#size").value)};
+}
 function draw() {
+  if (!snapshot) return;
   logoObserver.disconnect();
-  const counts = Object.fromEntries(
-    Object.keys(labels).map((key) => [
-      key,
-      rows.filter((r) => key === "all" || r.status === key).length,
-    ]),
-  );
-
+  const {jobs, count, size, options} = snapshot;
+  const counts = Object.fromEntries(Object.keys(labels).map(k=>[k,snapshot.counts[k] || 0]));
   $("h1").textContent = labels[folder];
-  $("#view-caption").textContent = folder==="all"&&rows.length ? "已采集 JD "+rows.filter(r=>r.description?.trim()).length+" / "+rows.length : captions[folder];
-  const q = $("#search").value.trim().toLowerCase();
-  const visible = rows.filter(
-    (r) =>
-      (folder === "all" || r.status === folder) &&
-      (!filters.location || (r.location?.trim() || "待补全") === filters.location) &&
-      (!filters.experience || (r.experience?.trim() || "待补全") === filters.experience) &&
-      (!filters.detail || detailState(r) === filters.detail) &&
-      [r.title, r.company, r.location, r.experience]
-        .join(" ")
-        .toLowerCase()
-        .includes(q),
-  );
-  missingIds = visible.filter(r => detailState(r) === "待补采").map(r => r.id);
-  const key = JSON.stringify([folder,q,filters]);
-  if (key !== filterKey) {
-    filterKey = key;
-    page = 1;
-    $(".list-card").scrollTop = 0;
-  }
-  const size = Number($("#size").value);
-  const total = Math.max(1, Math.ceil(visible.length / size));
-  page = Math.min(total, Math.max(1, page));
+  $("#view-caption").textContent = folder==="all" && counts.all ? "已采集 JD "+snapshot.jd+" / "+counts.all : captions[folder];
+  const total = Math.max(1, Math.ceil(count / size));
   const start = (page - 1) * size;
-  $("#pager").hidden = !visible.length;
-  $("#range").textContent = `${start+1}–${Math.min(start+size,visible.length)} / ${visible.length} 条`;
+  $("#pager").hidden = !count;
+  $("#range").textContent = `${start+1}–${Math.min(start+size,count)} / ${count} 条`;
   const pages = $("#pages");
   if (pages.options.length !== total) {
     pages.replaceChildren(...Array.from({length:total}, (_,i) =>
@@ -151,27 +151,28 @@ function draw() {
   $("#next").disabled = page === total;
   batchButton();
   $("#outbox").textContent = "待投递 · " + counts.queued;
-  $("#view-count").textContent = visible.length;
-  $("#stat-total").textContent = rows.length;
-  $("#stat-pending").textContent = rows.filter((r) =>
-    ["new", "draft", "review"].includes(r.status),
-  ).length;
-  const sentCount = rows.filter((r) => r.status === "sent").length;
-  $("#stat-sent").textContent = sentCount;
-  $("#stat-progress").style.width = rows.length
-    ? `${sentCount ? Math.max(4, Math.round((sentCount / rows.length) * 100)) : 0}%`
-    : "0%";
-  window.renderInbox({jobs: visible.slice(start, start + size), labels, counts, folder,
-    rows, filters, change: next => { filters = next; draw(); },
-    salary: displaySalary, open: openJob, empty: rows.length ? "暂无匹配的岗位" : "等待采集岗位"});
+  $("#view-count").textContent = count;
+  $("#stat-total").textContent = snapshot.total;
+  $("#stat-pending").textContent = counts.new+counts.draft+counts.review;
+  $("#stat-sent").textContent = counts.sent;
+  $("#stat-progress").style.width = counts.sent ? Math.max(4,Math.round(100*counts.sent/snapshot.total))+"%" : "0%";
+  const eligible = new Set(jobs.filter(r=>["new","draft"].includes(r.status)).map(r=>r.id));
+  const current = snapshot;
+  window.renderInbox({jobs, labels, counts, folder, eligible, marked, markJobs, ignoring, ignoreMarked,
+    eligibleCount:snapshot.eligible, markAll:async()=>{
+      const ids = await api("inbox_ids",{...query(),kind:"eligible"});
+      if (snapshot === current) markJobs(ids,true);
+    },
+    options, filters, change: next => { filters = next; load(true); },
+    salary: displaySalary, open: openJob, empty: snapshot.total ? "暂无匹配的岗位" : "等待采集岗位"});
   observeLogos(document);
 }
 const collecting = new Map();
-let missingIds = [], batchRunning = false, stopBatch = false;
+let batchRunning = false, stopBatch = false;
 const batchDialog = $("#batch-dialog");
 function batchButton() {
-  $("#batch").hidden = !batchRunning && !missingIds.length;
-  $("#batch").textContent = batchRunning ? "补采进度" : "一键补采 · " + missingIds.length;
+  $("#batch").hidden = !batchRunning && !(snapshot?.missing || 0);
+  $("#batch").textContent = batchRunning ? "补采进度" : "一键补采 · " + (snapshot?.missing || 0);
 }
 $("#batch-hide").onclick = () => batchDialog.close();
 $("#batch-stop").onclick = () => {
@@ -185,12 +186,9 @@ $("#batch").onclick = async () => {
   batchRunning = true;
   stopBatch = false;
   batchButton();
-  const ids = missingIds.slice();
+  let ids = [], skipped = 0, full = 0;
   let done = 0, message = "";
   const render = () => {
-    const completed = new Set(ids.slice(0, done));
-    const skipped = rows.filter(r => completed.has(r.id) && r.unavailable).length;
-    const full = rows.filter(r => completed.has(r.id) && detailState(r) === "已补齐").length;
     $("#batch-summary").textContent = `已处理 ${done} / ${ids.length}　已补齐 ${full}　仍缺失 ${done-full-skipped}　不可访问 ${skipped}`;
     $("#batch-progress").max = ids.length;
     $("#batch-progress").value = done;
@@ -199,9 +197,10 @@ $("#batch").onclick = async () => {
   $("#batch-stop").disabled = false;
   $("#batch-stop").textContent = "停止后续补采";
   try {
+    ids = await api("inbox_ids",{...query(),kind:"missing"});
     for (const id of ids) {
       if (stopBatch) break;
-      const row = rows.find(r => r.id === id);
+      let row = await api('job_detail',{id});
       if (row && needsDetail(row)) {
         message = [row.company, row.title].filter(Boolean).join(" · ");
         render();
@@ -213,6 +212,7 @@ $("#batch").onclick = async () => {
           await new Promise(resolve => setTimeout(resolve, 500));
           result = await api("detail_status", {id, ticket});
         } while (!result && Date.now() < limit && !stopBatch);
+        row = await api('job_detail',{id});
         await load();
         if (!result) {
           await api("detail_cancel", {id, ticket});
@@ -225,6 +225,8 @@ $("#batch").onclick = async () => {
           return;
         }
       }
+      if (row.unavailable) skipped++;
+      else if (!needsDetail(row)) full++;
       done++;
     }
     message = stopBatch ? "已停止" : "本轮补采结束";
@@ -263,6 +265,14 @@ function updateDetail(r) {
   }
   const meta = title.parentElement.nextElementSibling;
   meta.textContent = [r.company,r.location,r.experience || "经验待补全",displaySalary(r.salary)].filter(Boolean).join("　");
+  const skills = drawer.querySelector(".job-skills") || document.createElement("div");
+  skills.className = "job-skills";
+  if (!skills.isConnected) drawer.querySelector(".job-description pre").before(skills);
+  skills.replaceChildren(...(r.tags || []).map(tag=>{
+    const label = document.createElement("span");
+    label.textContent = tag;
+    return label;
+  }));
   const observedAt = time => new Date(time.replace(" ","T")+"Z").toLocaleString("zh-CN");
   const history = [];
   if (r.appSent) history.push("App 投递 · " + observedAt(r.appSent));
@@ -279,21 +289,45 @@ function updateDetail(r) {
   }
 }
 async function load(force = false) {
-  const next = await api("list");
-  if (force || JSON.stringify(next) !== JSON.stringify(rows)) {
-    rows = next;
-    draw();
-    const current = rows.find(row => String(row.id) === drawer.dataset.job);
-    if (current) updateDetail(current);
+  const params = query();
+  const key = JSON.stringify([folder,params.q,filters]);
+  if (key !== filterKey) {
+    filterKey = key;
+    marked.clear();
+    params.page = page = 1;
+    $(".list-card").scrollTop = 0;
+    snapshot = null;
+    $("#selection-actions").hidden = true;
+    $("#batch").disabled = true;
+    $(".list-card").inert = true;
   }
+  const seq = ++sequence;
+  const version = await api("inbox_version");
+  if (seq !== sequence) return;
+  if (!force && snapshot && page === snapshot.page && params.size === snapshot.size && revision === version && !snapshot.jobs.some(j=>j.authorized)) return;
+  const next = await api("inbox_page",params);
+  if (seq !== sequence) return;
+  if (marked.size && version !== revision) {
+    const valid = new Set(await api("inbox_ids",{...params,kind:"eligible"}));
+    if (seq !== sequence) return;
+    for (const id of marked) if (!valid.has(id)) marked.delete(id);
+  }
+  snapshot = next;
+  page = next.page;
+  revision = version;
+  $("#selection-actions").hidden = false;
+  $("#batch").disabled = false;
+  $(".list-card").inert = false;
+  draw();
+  if (drawer.open && drawer.dataset.job) updateDetail(await api("job_detail",{id:Number(drawer.dataset.job)}));
 }
 $("nav").onclick = (e) => {
   const button = e.target.closest("button");
   if (!button) return;
   folder = button.dataset.folder;
-  draw();
+  load(true);
 };
-$("#search").oninput = draw;
+$("#search").oninput = () => load(true);
 $("#refresh").onclick = async () => {
   const button = $("#refresh");
   button.classList.add("is-loading");
@@ -314,7 +348,7 @@ document.addEventListener("keydown", (event) => {
 $("#outbox").onclick = () => {
   folder = "queued";
   $("#search").value = "";
-  draw();
+  load(true);
 };
 function displaySalary(value) {
   return value && !/[\ue000-\uf8ff]/.test(value) ? value : "待补全";
@@ -446,7 +480,8 @@ document.addEventListener("click", async event => {
   await api("open", {url: link.href});
 }, true);
 
-async function openJob(r) {
+async function openJob(job) {
+  const r = await api("job_detail",{id:job.id});
   const opts = await api("settings");
   const queued = r.status === "queued";
   const image = r.task
@@ -555,23 +590,23 @@ async function openJob(r) {
     }
     if (op === "prioritize_detail") {
       if (collecting.has(r.id)) return;
-      const timer = setTimeout(() => {
+      const timer = setTimeout(async () => {
         if (collecting.get(r.id) !== timer) return;
         collecting.delete(r.id);
-        const current = rows.find(row => row.id === r.id);
+        const current = await api('job_detail',{id:r.id});
         if (current && drawer.open && drawer.dataset.job === String(r.id)) {
           updateDetail(current);
           notice("信息尚未补齐，请检查扩展连接和 BOSS 登录状态后重试");
         }
       }, 20000);
       collecting.set(r.id, timer);
-      updateDetail(rows.find(row => row.id === r.id) || r);
+      updateDetail(r);
       try {
         await api("prioritize_detail", {id:r.id, ticket:crypto.randomUUID()});
       } catch (error) {
         clearTimeout(timer);
         collecting.delete(r.id);
-        updateDetail(rows.find(row => row.id === r.id) || r);
+        updateDetail(r);
         notice(String(error));
       }
       return;
@@ -621,6 +656,7 @@ async function openJob(r) {
     );
   };
 }
+window.addEventListener("inbox-refresh",()=>load(true));
 load(true);
 const discover = $("#discover");
 async function discovery(enabled) {
@@ -630,7 +666,7 @@ async function discovery(enabled) {
     const active = await api("discovery", {enabled}) === true;
     if (discover.getAttribute("aria-pressed") !== String(active)) window.renderToolbar(active);
     if (enabled !== undefined)
-      notice(active ? "发现已开启，扩展将打开专用窗口。10 分钟后自动停止" : "发现已停止");
+      notice(active ? "已开启 BOSS 推荐列表采集，10 分钟后自动停止" : "已停止采集推荐岗位");
   } finally {
     discover.disabled = false;
   }

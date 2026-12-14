@@ -1,0 +1,171 @@
+use super::*;
+
+// data_version can only be compared across reads on the same connection.
+static MONITOR: Mutex<Option<(PathBuf, Connection)>> = Mutex::new(None);
+pub fn version(app: &App) -> ResultV {
+    let mut guard = MONITOR.lock().unwrap();
+    if guard.as_ref().map(|v| &v.0) != Some(&app.path) {
+        *guard = Some((app.path.clone(), Connection::open(&app.path)?));
+    }
+    let db = &guard.as_ref().unwrap().1;
+    let n: i64 = db.query_row("PRAGMA data_version", [], |r| r.get(0))?;
+    Ok(json!(n))
+}
+
+const BASE:&str="WITH base AS NOT MATERIALIZED (
+ SELECT i.*, CASE WHEN ba.resume_seen IS NOT NULL AND status NOT IN ('sending','review','sent') THEN 'sent'
+ WHEN contacted=1 AND status IN ('new','draft') THEN 'contacted' ELSE status END AS state,
+ coalesce(nullif(trim(location),''),'待补全') city,
+ coalesce(nullif(trim(experience),''),'待补全') exp,
+ coalesce(trim(description),'')<>'' has_jd,
+ EXISTS(SELECT 1 FROM detail_requests WHERE job_id=i.id AND result='unavailable') unavailable
+ FROM inbox i LEFT JOIN job_extra e ON e.job_id=i.id LEFT JOIN browser_activity ba ON ba.job_id=i.id
+)";
+const FILTER:&str=", scoped AS NOT MATERIALIZED (
+ SELECT *,CASE WHEN unavailable THEN '不可访问'
+ WHEN NOT has_jd OR city='待补全' OR exp IN ('待补全','学历不限')
+ OR coalesce(trim(salary),'') IN ('','待补全') OR salary GLOB '*[\u{e000}-\u{f8ff}]*' THEN '待补采'
+ ELSE '已补齐' END detail
+ FROM base WHERE CASE WHEN ?1='all' THEN state!='ignored' ELSE state=?1 END
+), hits AS NOT MATERIALIZED (
+ SELECT * FROM scoped WHERE (?2='' OR city=?2) AND (?3='' OR exp=?3) AND (?4='' OR detail=?4)
+ AND (?5='' OR instr(lower(concat_ws(' ',title,company,coalesce(location,''),coalesce(experience,''),
+ (SELECT group_concat(tag,' ') FROM job_tags WHERE job_id=scoped.id))),lower(?5))>0)
+) ";
+
+fn records(mut stmt: rusqlite::Statement, args: impl rusqlite::Params) -> ResultV {
+    let mut out = vec![];
+    for item in stmt.query_map(args, |r| r.get::<_, String>(0))? {
+        out.push(serde_json::from_str::<V>(&item?)?);
+    }
+    Ok(V::Array(out))
+}
+
+pub fn query(db: &Connection, op: &str, p: &V) -> ResultV {
+    let tx = db.unchecked_transaction()?;
+    if op == "assistant_rows" {
+        let sql=format!("{BASE} SELECT json_object('id',id,'title',title,'company',company,'location',location,
+          'experience',experience,'salary',salary,'body',body,'ready',recruiter_key IS NOT NULL,'url',url)
+          FROM base WHERE state IN ('new','draft')
+          AND (?1 IS NULL OR id IN (SELECT value FROM json_each(?1)))
+          AND (NOT EXISTS(SELECT 1 FROM json_each(?2,'$.titles')) OR EXISTS(SELECT 1 FROM json_each(?2,'$.titles') WHERE instr(lower(title),lower(value))))
+          AND (NOT EXISTS(SELECT 1 FROM json_each(?2,'$.cities')) OR EXISTS(SELECT 1 FROM json_each(?2,'$.cities') WHERE instr(lower(location),lower(value))))
+          AND NOT EXISTS(SELECT 1 FROM json_each(?2,'$.keywords') WHERE NOT instr(lower(concat_ws(' ',title,company,coalesce(experience,''),coalesce(description,''),coalesce(location,''))),lower(value)))
+          AND NOT EXISTS(SELECT 1 FROM json_each(?2,'$.exclude') WHERE instr(lower(concat_ws(' ',title,company,coalesce(experience,''),coalesce(description,''),coalesce(location,''))),lower(value)))
+          ORDER BY id DESC");
+        return records(
+            tx.prepare(&sql)?,
+            params![
+                p["ids"].as_array().map(|a| json!(a).to_string()),
+                p["filters"].to_string()
+            ],
+        );
+    }
+    let folder = p["folder"].as_str().unwrap_or("all");
+    let f = |k: &str| p["filters"][k].as_str().unwrap_or("");
+    let args = [
+        folder,
+        f("location"),
+        f("experience"),
+        f("detail"),
+        p["q"].as_str().unwrap_or(""),
+    ];
+    let prefix = format!("{BASE}{FILTER}");
+    if op == "inbox_ids" {
+        let condition = match p["kind"].as_str() {
+            Some("missing") => "detail='待补采'",
+            Some("eligible") => "state IN ('new','draft')",
+            _ => return Err("无效批次".into()),
+        };
+        let mut stmt = tx.prepare(&format!(
+            "{prefix} SELECT id FROM hits WHERE {condition} ORDER BY id DESC"
+        ))?;
+        let ids = stmt
+            .query_map(args, |r| r.get::<_, i64>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        return Ok(json!(ids));
+    }
+    let mut counts = json!({});
+    let (mut total, mut jd) = (0i64, 0i64);
+    let mut stmt = tx.prepare(&format!(
+        "{BASE} SELECT state,count(*),sum(has_jd) FROM base GROUP BY state"
+    ))?;
+    let mut groups = stmt.query([])?;
+    while let Some(r) = groups.next()? {
+        let state: String = r.get(0)?;
+        let n: i64 = r.get(1)?;
+        total += n;
+        if state != "ignored" {
+            jd += r.get::<_, i64>(2)?;
+        }
+        counts[state] = json!(n);
+    }
+    counts["all"] = json!(total - counts["ignored"].as_i64().unwrap_or(0));
+    let (n,missing,eligible):(i64,i64,i64)=tx.query_row(&format!("{prefix} SELECT count(*),
+        count(*) FILTER(WHERE detail='待补采'), count(*) FILTER(WHERE state IN ('new','draft')) FROM hits"),
+        args,|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+    let size = p["size"].as_i64().unwrap_or(20).clamp(1, 100);
+    let page = p["page"]
+        .as_i64()
+        .unwrap_or(1)
+        .clamp(1, ((n + size - 1) / size).max(1));
+    let mut options = json!({});
+    for field in ["city", "exp"] {
+        let mut stmt=tx.prepare(&format!("{BASE} SELECT DISTINCT {field} FROM base WHERE CASE WHEN ?1='all' THEN state!='ignored' ELSE state=?1 END"))?;
+        options[field] = json!(stmt
+            .query_map([folder], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?);
+    }
+    let jobs=records(tx.prepare(&format!("{prefix} SELECT json_object('id',id,'title',title,'company',company,'url',url,
+      'location',location,'experience',experience,'salary',salary,'status',state,'date',collected_at,'unavailable',unavailable,
+      'logo',(SELECT id FROM company_logos WHERE company=hits.company),
+      'authorized',(SELECT authorized_until>unixepoch() FROM dispatch WHERE dispatch.task=hits.task))
+      FROM hits ORDER BY id DESC LIMIT ?6 OFFSET ?7"))?,
+      params![args[0],args[1],args[2],args[3],args[4],size,(page-1)*size])?;
+    Ok(
+        json!({"jobs":jobs,"page":page,"size":size,"count":n,"counts":counts,"total":total,"jd":jd,
+        "missing":missing,"eligible":eligible,"options":options}),
+    )
+}
+
+#[test]
+fn pages() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = App {
+        path: dir.path().join("test.db"),
+        key: String::new(),
+    };
+    Connection::open(&app.path)
+        .unwrap()
+        .execute_batch(include_str!("../schema.sql"))
+        .unwrap();
+    let call = |op, p| run(&app, op, p).unwrap();
+    let v = version(&app).unwrap();
+    call(
+        "jobs",
+        json!([{"key":"a","title":"甲","description":"Rust","tags":["SQL"]},{"key":"b","title":"乙","location":"北京"},{"key":"c","title":"丙","contacted":true}]),
+    );
+    assert_ne!(v, version(&app).unwrap());
+    let data = call("inbox_page", json!({"size":2,"page":9}));
+    assert_eq!(data["page"], 2);
+    assert_eq!(data["jobs"][0]["id"], 1);
+    assert!(data["jobs"][0].get("description").is_none());
+    assert_eq!(call("job_detail", json!({"id":1}))["description"], "Rust");
+    assert_eq!(data["counts"]["contacted"], 1);
+    assert_eq!(call("inbox_ids", json!({"kind":"eligible"})), json!([2, 1]));
+    assert_eq!(call("inbox_page", json!({"q":"sql"}))["count"], 1);
+    assert_eq!(
+        call(
+            "inbox_page",
+            json!({"filters":{"location":"北京","detail":"待补采"}})
+        )["missing"],
+        1
+    );
+    assert_eq!(
+        call("assistant_rows", json!({"filters":{"keywords":["rust"]}}))[0]["id"],
+        1
+    );
+    call("ignore", json!({"id":1}));
+    assert_eq!(call("inbox_page", json!({"q":"sql"}))["count"], 0);
+    assert_eq!(call("inbox_page", json!({"folder":"ignored"}))["count"], 1);
+}

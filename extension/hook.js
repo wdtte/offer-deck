@@ -8,6 +8,9 @@ function capture(v) {
       const j = x.jobInfo || x;
       return {
         key: j.encryptJobId || j.encryptId,
+        tags: [j.skills,j.jobSkills,j.jobLabels,j.jobKeywords,j.jobKeywordList,x.skills]
+          .filter(Array.isArray).flat().map(t=>typeof t === "string" ? t : t?.name || t?.label)
+          .filter(t=>typeof t === "string" && t.trim()).map(t=>t.trim()),
         title: j.jobName,
         company: x.brandName || x.brandComInfo?.brandName || j.brandName || x.brandInfo?.brandName,
         logo: x.brandLogo || x.brandComInfo?.brandLogo || j.brandLogo ||

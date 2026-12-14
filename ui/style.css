@@ -1,31 +1,3 @@
-body { --chat-width: clamp(290px, 26vw, 390px); }
-.chat-open .app-shell { margin-right: var(--chat-width); }
-#chat-trigger,.chat-panel button,.agent-page button {
-  display:inline-flex; align-items:center; justify-content:center; gap:6px;
-  background:var(--surface-soft); color:var(--ink); padding:8px; border-radius:8px;
-}
-#assistant-toggle:empty { display:none; }
-#chat-trigger:hover,.chat-bar button:hover,.chat-bar button[aria-pressed=true] { background:var(--accent-soft); color:var(--accent); }
-.chat-panel,.agent-page { display:flex; flex-direction:column; gap:14px; min-height:0; background:var(--surface); }
-.chat-panel { position:fixed; inset:0 0 0 auto; width:var(--chat-width); padding:42px 16px 18px; border-left:1px solid var(--line-strong); }
-.chat-bar { display:flex; flex-wrap:wrap; gap:6px; align-items:center; }
-.chat-bar strong { flex:1; font-size:15px; }
-.chat-log { flex:1; min-height:0; overflow:hidden; }
-.chat-log button { margin:4px 0; }
-.chat-log p { white-space:pre-wrap; overflow-wrap:anywhere; line-height:1.7; }
-.chat-log .user { background:var(--surface-soft); padding:10px; margin-left:22px; border-radius:12px; }
-.chat-panel form { position:relative; }
-.chat-panel textarea,.agent-page textarea { width:100%; min-height:94px; padding:10px; background:var(--surface); color:var(--ink); border:1px solid var(--line-strong); border-radius:10px; font:inherit; resize:vertical; }
-.chat-panel textarea { padding-right:48px; }
-.chat-panel form button { position:absolute; right:10px; bottom:12px; background:var(--ink); color:var(--surface); }
-.chat-panel [role=alert],.agent-page [role=alert] { overflow-wrap:anywhere; color:var(--amber); max-height:100px; overflow:auto; }
-main:has(.agent-page)>:not(.agent-page) { display:none!important; }
-.agent-scroll { overflow:auto; }
-.agent-page table { width:100%; table-layout:auto; min-width:420px; }
-.agent-page :is(td,th) { white-space:normal; text-align:left; padding:10px 6px; width:auto; border-bottom:1px solid var(--line); }
-.agent-page textarea { min-width:200px; }
-.agent-page input[type=checkbox] { width:16px; height:16px; accent-color:var(--accent); }
-.chat-panel button:disabled,.agent-page button:disabled { opacity:.45; }
 :root {
   color-scheme: light;
   --canvas: #f2f3f5;
@@ -234,6 +206,15 @@ body > output { pointer-events: none; }
   .top-actions .search-box { flex-basis: 175px; }
   .column-filter { gap: 2px; }
 }
+.selection-bar, .inbox-field { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.selection-bar { flex-wrap: wrap; padding: 6px 10px; font-size: 13px; color: var(--ink); background: var(--surface-soft); }
+.selection-bar > span { margin-right: auto; }
+.selection-bar button { display: inline-flex; align-items: center; gap: 6px; padding: 6px 10px; border-radius: 6px; }
+.selection-bar button:last-child { border: 1px solid var(--line-strong); background: var(--surface); }
+.selection-bar button:enabled:hover, #jobs tr:has(input:checked) { background: var(--surface-muted); }
+.inbox-field input[type="checkbox"] { flex: none; width: 15px; height: 15px; margin: 0; accent-color: var(--blue); cursor: pointer; }
+.inbox-field input:disabled { cursor: default; opacity: .4; }
+#jobs .inbox-field .company-cell { min-width: 0; }
 .list-card { min-height: 180px; }
 
 em {
@@ -396,6 +377,8 @@ input, textarea { background: var(--surface-soft); border: 1px solid var(--line)
 #drawer h3 { margin: 15px 0 9px; font-size: 12px; }
 .job-description { margin: 18px 0 22px; }
 #drawer .job-description h3 { margin-top: 0; }
+.job-skills:not(:empty) { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0 12px; }
+.job-skills span { background: var(--surface-soft); color: var(--ink-2); font-size: 12px; padding: 4px 9px; border-radius: 5px; overflow-wrap: anywhere; }
 #drawer .job-description pre { margin: 0; }
 #drawer textarea { width: 100%; min-height: 135px; margin: 0 0 11px; padding: 12px; line-height: 1.7; resize: vertical; }
 #drawer pre { padding: 17px; color: var(--ink-2); font: 11.5px/1.8 var(--font); white-space: pre-wrap; overflow-wrap: anywhere; background: var(--surface-soft); border: 1px solid var(--line); border-radius: 14px; }

@@ -7,3 +7,4 @@ gen/
 extension/dev-reload.json
 node_modules/
 ui/inbox.js
+ui/assistant.css

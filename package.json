@@ -2,10 +2,11 @@
   "name": "offer-deck-ui",
   "private": true,
   "scripts": {
-    "build": "esbuild frontend/inbox.tsx --bundle --minify --target=safari16 --outfile=ui/inbox.js"
+    "build": "tailwindcss -c frontend/tailwind.cjs -i frontend/assistant.css -o ui/assistant.css --minify && esbuild frontend/inbox.tsx --bundle --minify --target=safari16 --outfile=ui/inbox.js"
   },
   "dependencies": {
     "@ai-sdk/openai-compatible": "^2.0.96",
+    "@streamdown/cjk": "^1.0.6",
     "ai": "^6.0.347",
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
@@ -14,8 +15,12 @@
     "radix-ui": "^1.8.4",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
+    "streamdown": "^2.8.2",
     "tailwind-merge": "^3.7.3",
     "use-stick-to-bottom": "^1.1.6",
     "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "tailwindcss": "^3.4.17"
   }
 }

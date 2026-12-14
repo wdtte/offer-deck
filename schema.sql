@@ -2,9 +2,21 @@
 PRAGMA journal_mode = WAL;
 PRAGMA foreign_keys = ON;
 PRAGMA busy_timeout = 5000;
+CREATE TABLE IF NOT EXISTS assistant_sessions(
+ id TEXT PRIMARY KEY NOT NULL,
+ title TEXT NOT NULL,
+ history TEXT NOT NULL CHECK(json_valid(history)),
+ updated INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS model_keys(
  base TEXT PRIMARY KEY NOT NULL,
  api_key TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS job_tags(
+ job_id INTEGER NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+ tag TEXT NOT NULL COLLATE NOCASE,
+ PRIMARY KEY(job_id,tag)
 );
 
 CREATE TABLE IF NOT EXISTS browser_activity(
@@ -25,6 +37,13 @@ CREATE TABLE IF NOT EXISTS company_logos (
   image BLOB
 );
 
+CREATE TABLE IF NOT EXISTS assistant_jobs(
+ session TEXT NOT NULL REFERENCES assistant_sessions(id) ON DELETE CASCADE,
+ kind TEXT NOT NULL CHECK(kind IN ('pool','results')),
+ job INTEGER NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+ draft TEXT,
+ PRIMARY KEY(session,kind,job)
+);
 CREATE TABLE IF NOT EXISTS jobs (
   id INTEGER PRIMARY KEY,
   platform TEXT NOT NULL DEFAULT 'boss',

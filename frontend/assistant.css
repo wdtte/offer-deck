@@ -1,0 +1,165 @@
+@tailwind base;
+
+#assistant .agent-settings {
+  margin: auto;
+  width: min(920px, 94vw);
+  height: min(650px, 90vh);
+  padding: 0;
+  background: var(--background);
+  color: var(--foreground);
+  border: 1px solid var(--border);
+  font-size: 14px;
+  text-align: left;
+  white-space: normal;
+}
+.agent-settings[open] { display: grid; grid-template-rows: auto minmax(0,1fr) auto; }
+.agent-settings > :is(header,footer) { display: flex; align-items: center; gap: 10px; padding: 14px 20px; }
+.agent-settings > header { border-bottom: 1px solid var(--border); }
+.agent-settings > footer { border-top: 1px solid var(--border); }
+.agent-settings header button, .agent-settings footer small { margin-left: auto; }
+.agent-columns { display: grid; grid-template-columns: 1.2fr 1fr; overflow: auto; }
+.agent-columns section { padding: 20px; min-width: 0; overflow: auto; }
+.agent-columns section:first-child { display: flex; flex-direction: column; border-right: 1px solid var(--border); }
+.agent-columns h3 { margin: 0 0 14px; font-size: 14px; font-weight: 600; }
+.agent-settings :is(p,small,h3 code,dd) { color: var(--muted-foreground); font-size: 12px; line-height: 1.7; font-weight: 400; }
+.agent-settings p { margin: 8px 0 0; }
+.agent-settings [role=alert] { color: var(--destructive); }
+#assistant #agent-system { width: 100%; flex: 1; min-height: 200px; resize: none; padding: 14px; border-radius: 6px; border: 1px solid var(--input); line-height: 1.85; }
+.agent-columns section > details { border-top: 1px solid var(--border); padding: 14px 0; }
+.agent-columns summary { cursor: pointer; font-size: 13px; }
+.agent-columns details details { margin-top: 12px; }
+.agent-columns pre { white-space: pre-wrap; overflow-wrap: anywhere; background: var(--muted); padding: 10px; font-size: 12px; }
+.agent-columns dt { margin-top: 10px; font: 13px monospace; }
+.agent-columns dd { margin: 3px 0; }
+@media (max-width: 720px) {
+  .agent-columns { display: block; }
+  .agent-columns section:first-child { min-height: 360px; }
+}
+
+/* shadcn/ui Neutral, https://ui.shadcn.com/r/colors/neutral.json */
+:is(#assistant, #assistant-toggle, .agent-page) {
+  --radius: 0.625rem;
+  --background: oklch(1 0 0);
+  --foreground: oklch(0.145 0 0);
+  --card: oklch(1 0 0);
+  --card-foreground: oklch(0.145 0 0);
+  --popover: oklch(1 0 0);
+  --popover-foreground: oklch(0.145 0 0);
+  --primary: oklch(0.205 0 0);
+  --primary-foreground: oklch(0.985 0 0);
+  --secondary: oklch(0.97 0 0);
+  --secondary-foreground: oklch(0.205 0 0);
+  --muted: oklch(0.97 0 0);
+  --muted-foreground: oklch(0.556 0 0);
+  --accent: oklch(0.97 0 0);
+  --accent-foreground: oklch(0.205 0 0);
+  --destructive: oklch(0.577 0.245 27.325);
+  --border: oklch(0.922 0 0);
+  --input: oklch(0.922 0 0);
+  --ring: oklch(0.708 0 0);
+  background-color: var(--background);
+  color: var(--foreground);
+  font-family:
+    Geist,
+    -apple-system,
+    BlinkMacSystemFont,
+    sans-serif;
+}
+@media (prefers-color-scheme: dark) {
+  :is(#assistant, #assistant-toggle, .agent-page) {
+    --background: oklch(0.145 0 0);
+    --foreground: oklch(0.985 0 0);
+    --card: oklch(0.205 0 0);
+    --card-foreground: oklch(0.985 0 0);
+    --popover: oklch(0.205 0 0);
+    --popover-foreground: oklch(0.985 0 0);
+    --primary: oklch(0.922 0 0);
+    --primary-foreground: oklch(0.205 0 0);
+    --secondary: oklch(0.269 0 0);
+    --secondary-foreground: oklch(0.985 0 0);
+    --muted: oklch(0.269 0 0);
+    --muted-foreground: oklch(0.708 0 0);
+    --accent: oklch(0.269 0 0);
+    --accent-foreground: oklch(0.985 0 0);
+    --destructive: oklch(0.704 0.191 22.216);
+    --border: oklch(1 0 0 / 10%);
+    --input: oklch(1 0 0 / 15%);
+    --ring: oklch(0.556 0 0);
+  }
+}
+
+:is(#assistant, #assistant-toggle, .agent-page) :where(button, textarea) {
+  background-color: transparent;
+  color: inherit;
+  font: inherit;
+  padding: 0;
+  border-radius: 0;
+  box-shadow: none;
+}
+body {
+  --chat-width: clamp(328px, 28vw, 420px);
+}
+.chat-open .app-shell {
+  margin-right: var(--chat-width);
+}
+#assistant-toggle:empty {
+  display: none;
+}
+main:has(.agent-page) > :not(.agent-page) {
+  display: none !important;
+}
+:where(#assistant, #assistant-toggle, .agent-page) * {
+  border-style: solid;
+  border-width: 0;
+  border-color: var(--border);
+}
+.chat-panel {
+  width: var(--chat-width);
+}
+.agent-page {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-height: 0;
+}
+.agent-page .chat-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+.agent-page strong {
+  flex: 1;
+  font-size: 16px;
+}
+.agent-scroll {
+  overflow: auto;
+}
+.agent-page textarea {
+  min-width: 200px;
+}
+.agent-page input[type="checkbox"] {
+  width: 16px;
+  height: 16px;
+  accent-color: var(--primary);
+}
+
+@tailwind utilities;
+
+#main-content .candidate-list { flex: 1; min-height: 0; }
+#main-content .candidate-list [data-slot="table-container"] { overflow:visible; }
+#main-content .candidate-list table { min-width: 510px; border-collapse: separate; }
+#main-content .candidate-list :is(th,td) { white-space:normal; padding:12px 6px; text-align:left; }
+#main-content .candidate-list :is(th,td):first-child { width:44px; padding-left:16px; }
+#main-content .candidate-list th:nth-child(2) { width:28%; }
+#main-content .candidate-list th:nth-child(3) { width:19%; }
+#main-content .candidate-list th:last-child { width:auto; }
+#main-content .candidate-list td { border-top:1px solid var(--line); font-weight:400; }
+#main-content .candidate-list td:nth-child(3) { font-weight:600; color:var(--ink); font-variant-numeric:tabular-nums; }
+.agent-page .candidate-title { font-size:14px; color:var(--ink); font-weight:600; text-decoration:underline; text-underline-offset:3px; }
+.agent-page .candidate-title:hover { color:var(--accent); }
+#main-content .candidate-list tbody tr:is(:hover,:focus-within,[data-state=selected]) { background:var(--surface-soft); box-shadow: inset 3px 0 var(--accent); }
+#main-content .candidate-list textarea { padding:0 6px; min-width:0; min-height:40px; font:400 13px/20px var(--font); box-shadow:none; resize:vertical; border:1px solid transparent; }
+#main-content .candidate-list textarea:is(:hover,:focus) { background:var(--surface); border-color:var(--line-strong); }
+.candidate-list textarea:focus { min-height:100px!important; }
+.candidate-list [role=alert] { color:var(--amber); }
