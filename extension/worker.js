@@ -27,11 +27,14 @@ let syncing = Promise.resolve();
 function sync() {
   syncing = syncing
     .then(flush)
-    .catch(() => store.set({ status: "待同步，请打开 JobDesk 并检查配对" }));
+    .catch(() => store.set({ status: "待同步，请打开 Offer Deck 并检查配对" }));
   return syncing;
 }
 chrome.alarms.create("sync", { periodInMinutes: 1 });
-chrome.alarms.onAlarm.addListener(sync);
+chrome.alarms.onAlarm.addListener(() => {
+  sync();
+  poll();
+});
 chrome.runtime.onMessage.addListener((m, s, reply) => {
   (async () => {
     if (m.jobs && s.tab) {
@@ -39,53 +42,67 @@ chrome.runtime.onMessage.addListener((m, s, reply) => {
       await store.set({ ["pending-" + crypto.randomUUID()]: m.jobs });
       return sync();
     }
+    if (s.tab && m.op === "tick") return poll(s.tab.id);
     if (s.tab) return;
     if (m.op === "pair") {
       await api("ping", {}, m.token);
       await store.set({ token: m.token, status: "已连接，请刷新职位页" });
       await sync();
     }
-    if (m.op === "stop") await store.set({ running: false });
-    if (m.op === "start" && !busy) queue();
   })()
     .catch((e) => store.set({ status: String(e) }))
     .finally(() => reply(true));
   return true;
 });
-let busy = false;
-async function queue() {
+let busy = false,
+  nextDetail = 0;
+async function poll(tabId) {
+  if (busy) return;
   busy = true;
   try {
-    await store.set({ running: true, status: "正在领取任务" });
-    while ((await store.get("running")).running) {
-      const job = await api("claim");
-      if (!job) {
-        await store.set({ status: "无可领取任务，请检查待核实列表" });
-        break;
-      }
-      let result;
-      try {
-        const tab = await chrome.tabs.create({ url: job.url, active: true });
-        for (let i = 0; i < 30; i++) {
-          await sleep(500);
-          if ((await chrome.tabs.get(tab.id)).status === "complete") break;
+    if (!(await store.get("token")).token) return;
+    const job = await api("claim_v2");
+    if (!job) {
+      if (tabId && Date.now() > nextDetail) {
+        nextDetail = Date.now() + 12000;
+        const url = await api("detail");
+        if (url) {
+          const item = await chrome.tabs
+            .sendMessage(tabId, { detail: url })
+            .catch(() => null);
+          if (item?.title && url.endsWith("/" + item.key + ".html"))
+            await api("jobs", [item]);
+          if(item?.description)await store.set({status:"已补充岗位详情 · "+new Date().toLocaleTimeString()});else {
+            nextDetail = Date.now() + 60000;
+            await store.set({
+              status: "详情暂不可读，已放慢采集。可在原网页浏览详情。",
+            });
+          }
         }
-        const [frame] = await chrome.scripting.executeScript({
-          target: { tabId: tab.id },
-          func: deliver,
-          args: [job],
-        });
-        result = frame.result;
-      } catch {}
-      result ||= {
-        state: "review",
-        detail: "页面跳转或执行中断，请检查聊天记录",
-      };
-      await api("result", { id: job.id, ...result });
-      await store.set({ status: result.detail });
-      if (result.state === "review") break;
-      await sleep(3000);
+      }
+      return;
     }
+    await store.set({ running: true, status: job.title });
+    let result;
+    try {
+      const tab = await chrome.tabs.create({ url: job.url, active: true });
+      for (let i = 0; i < 30; i++) {
+        await sleep(500);
+        if ((await chrome.tabs.get(tab.id)).status === "complete") break;
+      }
+      const [frame] = await chrome.scripting.executeScript({
+        target: { tabId: tab.id },
+        func: deliver,
+        args: [job],
+      });
+      result = frame.result;
+    } catch {}
+    result ||= {
+      state: "review",
+      detail: "页面跳转或执行中断，请检查聊天记录",
+    };
+    await api("result", { id: job.id, ...result });
+    await store.set({ status: result.detail });
   } catch (e) {
     await store.set({ status: String(e) + "，请检查队列" });
   } finally {
@@ -157,8 +174,45 @@ async function deliver(job) {
             el.innerText.trim() === job.body &&
             !el.querySelector(".error,.failed"),
         )
-      )
-        return { state: "sent", detail: "已检测到本人消息气泡" };
+      ) {
+        if (!job.image)
+          return { state: "sent", detail: "已检测到本人消息气泡" };
+        const valid = () =>
+          same() &&
+          root.isConnected &&
+          (root.dataset.bossId || root.dataset.bossid) === job.boss;
+        const files = [...root.querySelectorAll("input[type=file]")].filter(
+          (f) => /image|jpg|jpeg/i.test(f.accept),
+        );
+        if (!valid() || files.length !== 1)
+          return review("文字已发，未找到唯一图片上传入口");
+        const images = () =>
+          mine()
+            .flatMap((el) => [...el.querySelectorAll("img:not(.avatar)")])
+            .filter((img) => img.naturalWidth > 120);
+        const before = new Set(images());
+        const dt = new DataTransfer();
+        dt.items.add(
+          new File(
+            [Uint8Array.from(atob(job.image), (c) => c.charCodeAt(0))],
+            "resume.jpg",
+            { type: "image/jpeg" },
+          ),
+        );
+        files[0].files = dt.files;
+        files[0].dispatchEvent(new Event("change", { bubbles: true }));
+        for (let i = 0; i < 16; i++) {
+          await wait();
+          if (!valid()) break;
+          if (
+            images().some(
+              (img) => !before.has(img) && !img.closest(".error,.failed"),
+            )
+          )
+            return { state: "sent", detail: "已检测到文字和图片气泡" };
+        }
+        return review("文字已发，请核实图片是否发送成功，勿重复投递");
+      }
     }
     break;
   }

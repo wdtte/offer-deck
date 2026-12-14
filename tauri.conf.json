@@ -1,12 +1,20 @@
 {
-  "productName": "JobDesk",
+  "productName": "Offer Deck",
   "identifier": "local.jobdesk.app",
   "build": { "frontendDist": "ui" },
   "app": {
     "windows": [
-      { "title": "JobDesk", "width": 1210, "height": 800, "minWidth": 900 }
+      {
+        "title": "Offer Deck",
+        "width": 1210,
+        "height": 800,
+        "minWidth": 900,
+        "titleBarStyle": "Overlay",
+        "hiddenTitle": true,
+        "trafficLightPosition": { "x": 18, "y": 18 }
+      }
     ],
     "withGlobalTauri": true
   },
-  "bundle": { "icon": [] }
+  "bundle": { "icon": ["icons/icon.png", "icons/icon.icns"] }
 }

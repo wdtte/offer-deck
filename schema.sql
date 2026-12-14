@@ -12,6 +12,7 @@ CREATE TABLE IF NOT EXISTS jobs (
   company TEXT NOT NULL,
   salary TEXT,
   location TEXT,
+  experience TEXT,
   description TEXT,
   recruiter_key TEXT,
   collected_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -70,3 +71,21 @@ coalesce(t.state,case when i.job_id is not null then 'ignored' when length(trim(
 FROM jobs j LEFT JOIN drafts d ON j.id=d.job_id AND d.account_key='local'
 LEFT JOIN deliveries t ON j.id=t.job_id AND t.account_key='local' AND t.state!='cancelled'
 LEFT JOIN ignored i ON i.job_id=j.id;
+
+CREATE TABLE IF NOT EXISTS job_extra(
+ job_id INTEGER PRIMARY KEY REFERENCES jobs(id),
+ contacted INTEGER,
+ analysis TEXT,
+ checked INTEGER DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS preferences(
+ id INTEGER PRIMARY KEY CHECK(id=1), base TEXT NOT NULL, model TEXT NOT NULL,
+ resume TEXT NOT NULL DEFAULT '', image TEXT NOT NULL DEFAULT '', filename TEXT NOT NULL DEFAULT ''
+);
+INSERT OR IGNORE INTO preferences(id,base,model) VALUES(1,'https://api.openai.com/v1','gpt-4.1-mini');
+CREATE TABLE IF NOT EXISTS dispatch(
+ task INTEGER PRIMARY KEY REFERENCES deliveries(id),
+ company TEXT NOT NULL,title TEXT NOT NULL,
+ image TEXT NOT NULL, filename TEXT NOT NULL,
+ authorized_until INTEGER NOT NULL DEFAULT 0
+);

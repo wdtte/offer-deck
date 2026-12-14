@@ -2,20 +2,30 @@
   body {
     width: 270px;
     padding: 12px;
-    color: #243352;
+    color: #17181b;
     font: 14px -apple-system;
+  }
+  h2 {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    margin: 4px 0 14px;
+  }
+  h2 img {
+    width: 32px;
+    height: 32px;
   }
   button,
   input {
     padding: 9px;
     border-radius: 6px;
-    border: 1px solid #ccd5ea;
+    border: 1px solid #dfe1e5;
     width: 100%;
     margin: 4px 0;
     box-sizing: border-box;
   }
   button {
-    background: #245ede;
+    background: #17181b;
     color: white;
     cursor: pointer;
   }
@@ -23,13 +33,10 @@
     line-height: 1.6;
   }
 </style>
-<h2>JobDesk</h2>
+<h2><img src="icons/icon-32.png" alt="" />Offer Deck</h2>
 <input type="password" placeholder="输入 Mac App 配对码" /><button>
   连接并开启采集
 </button>
 <p></p>
-<label
-  ><input style="width: auto" type="checkbox" /> 已核对当前求职账号并关闭 BOSS
-  自动打招呼</label
-><button>执行已确认队列</button><button>本条结束后停止</button>
+<p>仅采集岗位并执行 Offer Deck 中逐条授权的投递。请在 App 的「待投递」核对并发送。</p>
 <script src="popup.js"></script>

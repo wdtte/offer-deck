@@ -12,7 +12,14 @@ function capture(v) {
         company: x.brandName || x.brandComInfo?.brandName,
         salary: j.salaryDesc,
         location: j.cityName,
+        experience: j.jobExperience || j.experienceName || j.experience,
         description: j.postDescription,
+        contacted: [x, j, x.bossInfo].some(
+          (v) =>
+            v?.friendStatus === 1 || v?.isFriend === true || v?.isChat === true,
+        )
+          ? true
+          : undefined,
         boss: x.encryptBossId || x.bossInfo?.encryptBossId,
       };
     })
