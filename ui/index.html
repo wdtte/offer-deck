@@ -16,26 +16,25 @@
           <span class="brand-mark" aria-hidden="true"><img src="icon.png" alt="" /></span>
           <span class="brand-copy">
             <strong>Offer Deck</strong>
-            <small>求职工作台</small>
           </span>
         </div>
 
+        <button id="collapse" aria-label="折叠侧栏" aria-expanded="true">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M9 3v18"/></svg>
+        </button>
+        <section class="overview" aria-label="岗位概览">
+          <span><strong id="stat-total"></strong>全部</span>
+          <span><strong id="stat-pending"></strong>待跟进</span>
+          <span><strong id="stat-sent"></strong>已投递</span>
+          <div><i id="stat-progress"></i></div>
+        </section>
         <div class="sidebar-heading">
           <span>收件箱</span>
-          <span class="local-pill"><i aria-hidden="true"></i>本机</span>
         </div>
-        <nav></nav>
+        <nav aria-label="按岗位状态筛选"></nav>
 
         <div class="sidebar-footer">
-          <div class="privacy-note">
-            <span class="privacy-icon" aria-hidden="true">
-              <svg viewBox="0 0 16 16" fill="none">
-                <path d="M4.2 7V5.4a3.8 3.8 0 1 1 7.6 0V7M3.3 7h9.4v6.5H3.3z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round" />
-              </svg>
-            </span>
-            <span><strong>数据保存在本地</strong><small>岗位与草稿不会上传</small></span>
-          </div>
-          <button id="settings" type="button">
+          <button id="settings" type="button" aria-label="偏好设置" title="偏好设置">
             <svg viewBox="0 0 18 18" fill="none" aria-hidden="true">
               <circle cx="9" cy="9" r="2.25" stroke="currentColor" stroke-width="1.5" />
               <path d="M9 2.2v1.5M9 14.3v1.5M2.2 9h1.5M14.3 9h1.5M4.2 4.2l1 1M12.8 12.8l1 1M13.8 4.2l-1 1M5.2 12.8l-1 1" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
@@ -49,120 +48,39 @@
       <main id="main-content">
         <header class="topbar">
           <div class="page-heading">
-            <p class="eyebrow">JOB INBOX</p>
             <div class="page-title-row">
               <h1></h1>
               <span id="view-count" class="count-pill">0</span>
             </div>
             <p id="view-caption">集中查看、筛选并推进所有求职机会</p>
           </div>
-          <div class="top-actions">
-            <label class="search-box" for="search">
-              <svg viewBox="0 0 18 18" fill="none" aria-hidden="true">
-                <circle cx="8" cy="8" r="4.8" stroke="currentColor" stroke-width="1.5" />
-                <path d="m11.6 11.6 3.5 3.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
-              </svg>
-              <input id="search" type="search" placeholder="搜索岗位、公司或城市" autocomplete="off" />
-              <kbd>⌘ K</kbd>
-            </label>
-            <button class="refresh-btn" id="outbox">待投递</button><button id="refresh" class="refresh-btn" type="button">
-              <svg viewBox="0 0 18 18" fill="none" aria-hidden="true">
-                <path d="M14.7 9A5.7 5.7 0 1 1 13 5M14.7 3v3.2h-3.2" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" />
-              </svg>
-              <span>刷新</span>
-            </button>
-          </div>
+          <div class="top-actions" role="group" aria-label="岗位工具栏"></div>
         </header>
 
-        <section class="metrics" aria-label="岗位概览">
-          <article class="metric-card metric-card--dark">
-            <div class="metric-top">
-              <span class="metric-label">全部岗位</span>
-              <span class="metric-orbit" aria-hidden="true"><i></i></span>
-            </div>
-            <div class="metric-value"><strong id="stat-total">0</strong><span>个机会</span></div>
-            <div class="metric-progress" aria-hidden="true"><span id="stat-progress"></span></div>
-            <p>从采集到投递，进度一目了然</p>
-          </article>
-          <article class="metric-card">
-            <div class="metric-top">
-              <span class="metric-icon metric-icon--warm" aria-hidden="true">
-                <svg viewBox="0 0 18 18" fill="none"><path d="M4 4.2h10v9.6H4zM6.5 2.7h5M6.5 7h5M6.5 10h3.2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" /></svg>
-              </span>
-              <span class="metric-kicker">NEEDS ACTION</span>
-            </div>
-            <div class="metric-value"><strong id="stat-pending">0</strong><span>待处理</span></div>
-            <p>待确认文案或核实状态</p>
-          </article>
-          <article class="metric-card">
-            <div class="metric-top">
-              <span class="metric-icon metric-icon--green" aria-hidden="true">
-                <svg viewBox="0 0 18 18" fill="none"><path d="m3.7 9.2 3.2 3.2 7.4-7.2" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" /></svg>
-              </span>
-              <span class="metric-kicker">COMPLETED</span>
-            </div>
-            <div class="metric-value"><strong id="stat-sent">0</strong><span>已投递</span></div>
-            <p>已完成沟通的岗位机会</p>
-          </article>
-        </section>
 
-        <section class="list-card" aria-label="岗位列表">
-          <div class="row head" aria-hidden="true">
-            <span>岗位 / 公司</span><span>城市</span><span>经验要求</span><span>薪资</span><span>状态</span><span>采集日期</span>
-          </div>
-          <div id="jobs" role="list"></div>
-        </section>
+        <section class="list-card" aria-label="岗位列表"></section>
+        <footer id="pager"></footer>
       </main>
     </div>
 
+    <div id="assistant"></div>
+    <dialog id="batch-dialog" aria-labelledby="batch-title">
+      <div class="dialog-header"><h2 id="batch-title">批量补采</h2>
+        <button class="dialog-close" id="batch-hide" aria-label="关闭进度窗口">×</button>
+      </div>
+      <div id="batch-summary" role="status"></div>
+      <progress id="batch-progress" value="0" max="1" aria-label="补采进度"></progress>
+      <p id="batch-current"></p>
+      <button class="dialog-action" id="batch-stop">停止后续补采</button>
+    </dialog>
     <dialog id="drawer" aria-label="岗位详情"></dialog>
-    <dialog id="prefs">
-      <form method="dialog" class="dialog-shell">
-        <div class="dialog-header">
-          <span class="dialog-icon" aria-hidden="true">
-            <svg viewBox="0 0 20 20" fill="none"><circle cx="10" cy="10" r="2.6" stroke="currentColor" stroke-width="1.6" /><path d="M10 2.7v1.8M10 15.5v1.8M2.7 10h1.8M15.5 10h1.8M4.8 4.8l1.3 1.3M13.9 13.9l1.3 1.3M15.2 4.8l-1.3 1.3M6.1 13.9l-1.3 1.3" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" /></svg>
-          </span>
-          <span><h2>偏好设置</h2><p>管理浏览器扩展连接和 AI 生成信息</p></span>
-          <button class="dialog-close" value="cancel" aria-label="关闭设置" type="submit">×</button>
-        </div>
-
-        <div class="form-group">
-          <label for="token"><span>扩展配对码</span><small>复制到 Chrome 扩展，连接本机数据库</small></label>
-          <div class="token-field">
-            <input readonly id="token" />
-            <button id="copy-token" type="button">
-              <svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="5.2" y="4.8" width="7.3" height="8" rx="1.5" stroke="currentColor" stroke-width="1.35" /><path d="M10.2 4.8V3.9c0-.8-.6-1.4-1.4-1.4H4c-.8 0-1.4.6-1.4 1.4v5.2c0 .8.6 1.4 1.4 1.4h1.2" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" /></svg>
-              复制
-            </button>
-          </div>
-        </div>
-
-<div class="form-group llm">
-<label>Base URL<input id="base" placeholder="https://api.openai.com/v1"></label>
-<label>API Key<input id="secret" type="password" autocomplete="off" placeholder="留空沿用此地址的钥匙串密钥"></label>
-<label>Model<input id="model" placeholder="模型名称"></label>
-<small>生成文案或分析岗位时，将简介、简历文字和 JD 发送至该地址。</small>
-</div>
-<div class="form-group">
-<label>PDF 简历 · 多页纵向拼接为一张 JPEG<input id="pdf" type="file" accept="application/pdf"></label>
-<details id="preview"><summary>预览简历</summary><img alt="简历长图"></details>
-<label>简历文字<textarea id="resume" placeholder="上传后可校正文字，扫描件请手动填写"></textarea></label>
-<small>文字修改仅用于 AI，不改变发送的图片。</small>
-<button id="remove" type="button">移除简历</button>
-</div>
-        <div class="form-group">
-          <label for="profile"><span>个人简介</span><small>可补充简历之外的个人经历和求职偏好</small></label>
-          <textarea id="profile" placeholder="填写真实经历、技术栈和求职意向"></textarea>
-        </div>
-
-        <div class="storage-path"><span>本地数据位置</span><small id="path"></small></div>
-        <div class="dialog-footer">
-          <button value="cancel" type="submit">取消</button>
-          <button class="primary" id="done" value="default" type="button">保存设置</button>
-        </div>
-      </form>
+    <dialog id="prefs" aria-labelledby="prefs-heading"></dialog>
+    <dialog id="viewer" aria-label="简历预览">
+      <header><span></span><button type="button" aria-label="关闭预览" title="关闭预览" autofocus>×</button></header>
+      <div tabindex="0"><img alt="完整简历" /></div>
     </dialog>
     <output hidden role="status" aria-live="polite"></output>
+    <script src="inbox.js"></script>
     <script src="app.js"></script>
   </body>
 </html>

@@ -1,29 +1,33 @@
 function capture(v) {
-  const data = v?.zpData;
+  const data = v?.zpData?.jobDetail || v?.zpData;
   if (!data) return;
   const jobs = (
-    Array.isArray(data.jobList) ? data.jobList : data.jobInfo ? [data] : []
+    Array.isArray(data.jobList) ? data.jobList : data.jobInfo || data.jobName ? [data] : []
   )
     .map((x) => {
       const j = x.jobInfo || x;
       return {
         key: j.encryptJobId || j.encryptId,
         title: j.jobName,
-        company: x.brandName || x.brandComInfo?.brandName,
-        salary: j.salaryDesc,
+        company: x.brandName || x.brandComInfo?.brandName || j.brandName || x.brandInfo?.brandName,
+        logo: x.brandLogo || x.brandComInfo?.brandLogo || j.brandLogo ||
+          x.brandComInfo?.logo || x.brandInfo?.brandLogo || x.brandLogoUrl || x.companyLogo,
+        salary: [j.salaryDesc, j.salary, j.salaryName].find(s => typeof s === "string" && /[万千元kK面议]/.test(s)),
         location: j.cityName,
-        experience: j.jobExperience || j.experienceName || j.experience,
-        description: j.postDescription,
-        contacted: [x, j, x.bossInfo].some(
+        experience: [j.jobExperience, j.experienceName, j.experience, j.jobExperienceName, j.experienceDesc]
+          .find(s => typeof s === "string" && /年|应届|在校|不限|经验/.test(s) && !s.includes("学历")),
+        description: j.postDescription || j.jobDescription || j.jobDesc,
+        contacted: [x, j, x.bossInfo, x.relationInfo].some(
           (v) =>
-            v?.friendStatus === 1 || v?.isFriend === true || v?.isChat === true,
+            [1,"1"].includes(v?.friendStatus) || v?.isFriend === true ||
+            v?.isChat === true || v?.hasChat === true || v?.isContacted === true,
         )
           ? true
           : undefined,
         boss: x.encryptBossId || x.bossInfo?.encryptBossId,
       };
     })
-    .filter((j) => j.key && j.title);
+    .filter((j) => (j.key && (j.title || typeof j.contacted === "boolean")) || (j.company && j.logo));
   if (jobs.length)
     window.postMessage({ type: "jobdesk", jobs }, location.origin);
 }

@@ -26,23 +26,6 @@ const captions = {
   skipped: "暂时跳过、可以稍后重新处理",
   ignored: "不再关注的岗位机会",
 };
-const navIcons = {
-  all: '<svg viewBox="0 0 16 16" fill="none"><rect x="2" y="2" width="5" height="5" rx="1.3" stroke="currentColor" stroke-width="1.35"/><rect x="9" y="2" width="5" height="5" rx="1.3" stroke="currentColor" stroke-width="1.35"/><rect x="2" y="9" width="5" height="5" rx="1.3" stroke="currentColor" stroke-width="1.35"/><rect x="9" y="9" width="5" height="5" rx="1.3" stroke="currentColor" stroke-width="1.35"/></svg>',
-  new: '<svg viewBox="0 0 16 16" fill="none"><path d="M8 2.2v11.6M2.2 8h11.6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>',
-  draft:
-    '<svg viewBox="0 0 16 16" fill="none"><path d="M3 12.8l.5-2.7 7.7-7.7 2.4 2.4-7.7 7.7-2.9.3Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/></svg>',
-  queued:
-    '<svg viewBox="0 0 16 16" fill="none"><circle cx="8" cy="8" r="5.5" stroke="currentColor" stroke-width="1.35"/><path d="M8 4.7v3.6l2.4 1.4" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/></svg>',
-  sending:
-    '<svg viewBox="0 0 16 16" fill="none"><path d="m2.5 8.4 10.9-5-3.8 9.3-2.1-3-5-.8Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/></svg>',
-  sent: '<svg viewBox="0 0 16 16" fill="none"><path d="m3 8 3.1 3.1L13 4.8" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"/></svg>',
-  review:
-    '<svg viewBox="0 0 16 16" fill="none"><path d="M8 2.2 14 13H2L8 2.2Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/><path d="M8 6v3.2M8 11.4v.1" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/></svg>',
-  skipped:
-    '<svg viewBox="0 0 16 16" fill="none"><path d="m3.2 4.2 5 3.8-5 3.8V4.2ZM9.6 4.2l3.2 3.8-3.2 3.8" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/></svg>',
-  ignored:
-    '<svg viewBox="0 0 16 16" fill="none"><path d="m4 4 8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.45" stroke-linecap="round"/></svg>',
-};
 const esc = (x) =>
   String(x ?? "")
     .replaceAll("&", "&amp;")
@@ -67,42 +50,106 @@ window.onunhandledrejection = (e) => {
     e.reason?.message || (typeof e.reason === "string" ? e.reason : "");
   if (message && message !== "null") notice(message);
 };
+const logos = new Map();
+function avatar(r) {
+  const initial = Array.from(r.company?.trim() || "职")[0];
+  return '<span aria-hidden="true" class="company-avatar" data-logo="' +
+    (Number(r.logo) || 0) + '">' + esc(initial) + '</span>';
+}
+const logoObserver = new IntersectionObserver(entries => {
+  for (const entry of entries) {
+    if (!entry.isIntersecting) continue;
+    const el = entry.target;
+    logoObserver.unobserve(el);
+    const id = Number(el.dataset.logo);
+    if (!logos.has(id)) {
+      const pending = api("logo", { id }).catch(() => null);
+      logos.set(id, pending);
+      pending.then(src => {
+        if (!src) setTimeout(() => logos.delete(id), 60000);
+      });
+    }
+    logos.get(id).then(src => {
+      if (!src || !el.isConnected) return;
+      const img = new Image();
+      img.alt = "";
+      img.onload = () => el.replaceChildren(img);
+      img.src = src;
+    });
+  }
+});
+function observeLogos(root) {
+  root.querySelectorAll('.company-avatar:not([data-logo="0"])').forEach(el => logoObserver.observe(el));
+}
+let page = 1, filterKey;
+function setSidebar(compact) {
+  $(".app-shell").classList.toggle("compact", compact);
+  const toggle = $("#collapse");
+  toggle.title = compact ? "展开侧栏" : "折叠侧栏";
+  toggle.setAttribute("aria-label", toggle.title);
+  toggle.setAttribute("aria-expanded", String(!compact));
+  localStorage.setItem("compact", String(compact));
+}
+setSidebar(localStorage.getItem("compact") === "true");
+$("#collapse").onclick = () => setSidebar(!$(".app-shell").classList.contains("compact"));
+function goPage(n) {
+  page = n;
+  draw();
+  $(".list-card").scrollTop = 0;
+}
+$("#prev").onclick = () => goPage(page - 1);
+$("#next").onclick = () => goPage(page + 1);
+$("#size").onchange = () => goPage(1);
+$("#pages").onchange = () => goPage(Number($("#pages").value));
+let filters = {location:"",experience:"",detail:""};
+function detailState(row) {
+  return row.unavailable ? "不可访问" : needsDetail(row) ? "待补采" : "已补齐";
+}
 function draw() {
+  logoObserver.disconnect();
   const counts = Object.fromEntries(
     Object.keys(labels).map((key) => [
       key,
       rows.filter((r) => key === "all" || r.status === key).length,
     ]),
   );
-  $("nav").innerHTML = Object.entries(labels)
-    .map(
-      ([k, v]) =>
-        '<button type="button" data-folder="' +
-        k +
-        '" class="' +
-        (folder === k ? "active" : "") +
-        '" aria-current="' +
-        (folder === k ? "page" : "false") +
-        '"><span class="nav-icon" aria-hidden="true">' +
-        (navIcons[k] || navIcons.sent) +
-        '</span><span class="nav-label">' +
-        v +
-        '</span><span class="nav-count">' +
-        counts[k] +
-        "</span></button>",
-    )
-    .join("");
+
   $("h1").textContent = labels[folder];
-  $("#view-caption").textContent = folder==="all"&&rows.length ? "已采集 JD "+rows.filter(r=>r.description?.trim()).length+" / "+rows.length+"　·　浏览 BOSS 时自动补齐" : captions[folder];
+  $("#view-caption").textContent = folder==="all"&&rows.length ? "已采集 JD "+rows.filter(r=>r.description?.trim()).length+" / "+rows.length : captions[folder];
   const q = $("#search").value.trim().toLowerCase();
   const visible = rows.filter(
     (r) =>
       (folder === "all" || r.status === folder) &&
+      (!filters.location || (r.location?.trim() || "待补全") === filters.location) &&
+      (!filters.experience || (r.experience?.trim() || "待补全") === filters.experience) &&
+      (!filters.detail || detailState(r) === filters.detail) &&
       [r.title, r.company, r.location, r.experience]
         .join(" ")
         .toLowerCase()
         .includes(q),
   );
+  missingIds = visible.filter(r => detailState(r) === "待补采").map(r => r.id);
+  const key = JSON.stringify([folder,q,filters]);
+  if (key !== filterKey) {
+    filterKey = key;
+    page = 1;
+    $(".list-card").scrollTop = 0;
+  }
+  const size = Number($("#size").value);
+  const total = Math.max(1, Math.ceil(visible.length / size));
+  page = Math.min(total, Math.max(1, page));
+  const start = (page - 1) * size;
+  $("#pager").hidden = !visible.length;
+  $("#range").textContent = `${start+1}–${Math.min(start+size,visible.length)} / ${visible.length} 条`;
+  const pages = $("#pages");
+  if (pages.options.length !== total) {
+    pages.replaceChildren(...Array.from({length:total}, (_,i) =>
+      new Option(`第 ${i+1} / ${total} 页`, String(i+1))));
+  }
+  pages.value = String(page);
+  $("#prev").disabled = page === 1;
+  $("#next").disabled = page === total;
+  batchButton();
   $("#outbox").textContent = "待投递 · " + counts.queued;
   $("#view-count").textContent = visible.length;
   $("#stat-total").textContent = rows.length;
@@ -114,48 +161,130 @@ function draw() {
   $("#stat-progress").style.width = rows.length
     ? `${sentCount ? Math.max(4, Math.round((sentCount / rows.length) * 100)) : 0}%`
     : "0%";
-  $("#jobs").innerHTML =
-    visible
-      .map(
-        (r) =>
-          '<button type="button" class="row" data-id="' +
-          r.id +
-          '" aria-label="查看岗位：' +
-          escAttr(r.title) +
-          '"><span><b>' +
-          esc(r.title) +
-          "</b><small>" +
-          esc(r.company) +
-          "</small></span><span>" +
-          esc(r.location) +
-          "</span><span>" +
-          esc(r.experience || "不限") +
-          "</span><span>" +
-          esc(r.salary) +
-          '</span><em class="' +
-          r.status +
-          '">' +
-          (r.authorized && r.status === "queued"
-            ? "已授权"
-            : labels[r.status]) +
-          "</em><small>" +
-          new Date(r.date.replace(" ", "T") + "Z").toLocaleDateString("zh-CN") +
-          "</small></button>",
-      )
-      .join("") ||
-    '<div class="empty"><span class="empty-icon" aria-hidden="true"><svg viewBox="0 0 28 28" fill="none"><path d="M6.3 10h15.4v11H6.3zM10.4 10V8.2c0-.9.7-1.6 1.6-1.6h4c.9 0 1.6.7 1.6 1.6V10M6.8 13.6c4.4 3.1 10 3.1 14.4 0" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg></span><strong>' +
-      (rows.length ? "暂无匹配的岗位" : "等待采集岗位") +
-      "</strong><span>" +
-      (rows.length
-        ? "试试其他分类或关键词"
-        : "在偏好设置中复制配对码，连接扩展后浏览 BOSS 直聘。") +
-      "</span></div>";
+  window.renderInbox({jobs: visible.slice(start, start + size), labels, counts, folder,
+    rows, filters, change: next => { filters = next; draw(); },
+    salary: displaySalary, open: openJob, empty: rows.length ? "暂无匹配的岗位" : "等待采集岗位"});
+  observeLogos(document);
+}
+const collecting = new Map();
+let missingIds = [], batchRunning = false, stopBatch = false;
+const batchDialog = $("#batch-dialog");
+function batchButton() {
+  $("#batch").hidden = !batchRunning && !missingIds.length;
+  $("#batch").textContent = batchRunning ? "补采进度" : "一键补采 · " + missingIds.length;
+}
+$("#batch-hide").onclick = () => batchDialog.close();
+$("#batch-stop").onclick = () => {
+  if (!batchRunning) return batchDialog.close();
+  stopBatch = true;
+  $("#batch-stop").disabled = true;
+};
+$("#batch").onclick = async () => {
+  batchDialog.showModal();
+  if (batchRunning) return;
+  batchRunning = true;
+  stopBatch = false;
+  batchButton();
+  const ids = missingIds.slice();
+  let done = 0, message = "";
+  const render = () => {
+    const completed = new Set(ids.slice(0, done));
+    const skipped = rows.filter(r => completed.has(r.id) && r.unavailable).length;
+    const full = rows.filter(r => completed.has(r.id) && detailState(r) === "已补齐").length;
+    $("#batch-summary").textContent = `已处理 ${done} / ${ids.length}　已补齐 ${full}　仍缺失 ${done-full-skipped}　不可访问 ${skipped}`;
+    $("#batch-progress").max = ids.length;
+    $("#batch-progress").value = done;
+    $("#batch-current").textContent = message;
+  };
+  $("#batch-stop").disabled = false;
+  $("#batch-stop").textContent = "停止后续补采";
+  try {
+    for (const id of ids) {
+      if (stopBatch) break;
+      const row = rows.find(r => r.id === id);
+      if (row && needsDetail(row)) {
+        message = [row.company, row.title].filter(Boolean).join(" · ");
+        render();
+        const ticket = crypto.randomUUID();
+        await api("prioritize_detail", {id, ticket});
+        const limit = Date.now() + 22000;
+        let result;
+        do {
+          await new Promise(resolve => setTimeout(resolve, 500));
+          result = await api("detail_status", {id, ticket});
+        } while (!result && Date.now() < limit && !stopBatch);
+        await load();
+        if (!result) {
+          await api("detail_cancel", {id, ticket});
+          message = stopBatch ? "已停止" : "扩展未回执，请检查扩展配对和采集窗口";
+          return;
+        }
+        if (result === "blocked") {
+          done++;
+          message = "补采已暂停，请查看扩展日志确认原因。";
+          return;
+        }
+      }
+      done++;
+    }
+    message = stopBatch ? "已停止" : "本轮补采结束";
+  } catch (error) {
+    message = "补采中断，" + String(error);
+  } finally {
+    batchRunning = false;
+    render();
+    batchButton();
+    $("#batch-stop").disabled = false;
+    $("#batch-stop").textContent = "完成";
+  }
+};
+function needsDetail(r) {
+  return !r.description?.trim() || !r.location?.trim() ||
+    !r.experience?.trim() || r.experience.trim() === "学历不限" ||
+    displaySalary(r.salary?.trim()) === "待补全";
+}
+function updateDetail(r) {
+  if (!drawer.open || drawer.dataset.job !== String(r.id)) return;
+  const button = drawer.querySelector('[data-op="prioritize_detail"]');
+  const missing = needsDetail(r);
+  if (!missing) {
+    clearTimeout(collecting.get(r.id));
+    collecting.delete(r.id);
+  }
+  button.hidden = !missing;
+  button.disabled = collecting.has(r.id);
+  button.textContent = button.disabled ? "补采中…" : "补采";
+  const title = drawer.querySelector(".drawer-title-row");
+  window.renderJobTitle(title.querySelector("h1"), r);
+  const icon = title.querySelector(".company-avatar");
+  if (icon.dataset.logo !== String(r.logo || 0)) {
+    icon.outerHTML = avatar(r);
+    observeLogos(title);
+  }
+  const meta = title.parentElement.nextElementSibling;
+  meta.textContent = [r.company,r.location,r.experience || "经验待补全",displaySalary(r.salary)].filter(Boolean).join("　");
+  const observedAt = time => new Date(time.replace(" ","T")+"Z").toLocaleString("zh-CN");
+  const history = [];
+  if (r.appSent) history.push("App 投递 · " + observedAt(r.appSent));
+  if (r.resumeSeen) history.push("BOSS 手动投递 · 首次记录 " + observedAt(r.resumeSeen));
+  else if (r.browserSeen && !r.appSent) history.push("BOSS 已沟通 · 首次记录 " + observedAt(r.browserSeen));
+  meta.nextElementSibling.textContent = history.join("　") || (r.contacted || r.status === "sent" ? "已沟通" :
+    r.contacted === 0 || r.contacted === false ? "页面显示可发起沟通" : "沟通状态未知，执行前将再次核对");
+  if (r.description?.trim()) drawer.querySelector(".job-description pre").textContent = r.description;
+  const badge = drawer.querySelector(".bar em");
+  if (badge && ["contacted","sent"].includes(r.status)) {
+    badge.className = r.status;
+    badge.textContent = labels[r.status];
+    drawer.querySelectorAll('[data-op="authorize"],[data-op="confirm"]').forEach(b => b.disabled = true);
+  }
 }
 async function load(force = false) {
   const next = await api("list");
   if (force || JSON.stringify(next) !== JSON.stringify(rows)) {
     rows = next;
     draw();
+    const current = rows.find(row => String(row.id) === drawer.dataset.job);
+    if (current) updateDetail(current);
   }
 }
 $("nav").onclick = (e) => {
@@ -187,20 +316,59 @@ $("#outbox").onclick = () => {
   $("#search").value = "";
   draw();
 };
+function displaySalary(value) {
+  return value && !/[\ue000-\uf8ff]/.test(value) ? value : "待补全";
+}
+for (const modal of [$("#drawer"), $("#prefs")]) {
+  const outside = (e) => {
+    const box = modal.getBoundingClientRect();
+    return e.target === modal && (e.clientX < box.left || e.clientX > box.right ||
+      e.clientY < box.top || e.clientY > box.bottom);
+  };
+  let startedOutside = false;
+  modal.addEventListener("pointerdown", e => { startedOutside = outside(e); });
+  modal.addEventListener("click", e => {
+    if (!startedOutside || !outside(e)) return;
+    if (modal.requestClose) modal.requestClose();
+    else if (modal.dispatchEvent(new Event("cancel", {cancelable:true}))) modal.close();
+  });
+}
 let config = {};
+const viewer = $("#viewer");
+function resumeThumbnail(image, filename) {
+  if (!image) return "";
+  return `<button type="button" class="resume-thumb" aria-haspopup="dialog" title="全屏预览简历">
+    <img alt="预览简历" src="data:image/jpeg;base64,${image}">
+    <span>${esc(filename || "简历")}</span>
+  </button>`;
+}
+document.addEventListener("click", (event) => {
+  const thumb = event.target.closest(".resume-thumb");
+  if (!thumb) return;
+  $("#viewer span").textContent = thumb.querySelector("span").textContent;
+  $("#viewer img").src = thumb.querySelector("img").src;
+  viewer.showModal();
+  $("#viewer div").scrollTop = 0;
+});
+viewer.onclick = (event) => {
+  if (event.target === $("#viewer div") || event.target.closest("button"))
+    viewer.close();
+};
+viewer.onclose = () => $("#viewer img").removeAttribute("src");
+
 function showResume() {
-  const d = $("#preview");
-  d.hidden = !config.image;
-  d.querySelector("summary").textContent = "预览长图 · " + config.filename;
-  d.querySelector("img").src = config.image
-    ? "data:image/jpeg;base64," + config.image
-    : "";
+  $("#preview").innerHTML = resumeThumbnail(config.image, config.filename);
   $("#resume").value = config.resume;
+  $("#remove").hidden = !config.image && !config.filename;
+  $("#choose-pdf span").textContent = config.filename ? "替换 PDF" : "选择 PDF";
 }
 $("#pdf").onchange = async (e) => {
   const file = e.target.files[0];
   if (!file) return;
+  e.target.value = "";
+  if (!/\.pdf$/i.test(file.name)) return notice("请选择 PDF 文件");
   if (file.size > 20 * 1024 * 1024) return notice("请选择 20 MB 以内的 PDF");
+  $("#choose-pdf").disabled = $("#remove").disabled = true;
   const done = $("#done");
   done.disabled = true;
   e.target.disabled = true;
@@ -219,11 +387,11 @@ $("#pdf").onchange = async (e) => {
       filename: file.name,
     });
     showResume();
-    $("#preview").open = true;
     notice(result.pages + " 页已合成一张图片，请保存设置");
   } finally {
     done.disabled = false;
     e.target.disabled = false;
+    $("#choose-pdf").disabled = $("#remove").disabled = false;
     done.textContent = "保存设置";
   }
 };
@@ -239,7 +407,6 @@ $("#settings").onclick = async () => {
   for (const k of ["base", "model"]) $("#" + k).value = config[k];
   $("#pdf").value = "";
   $("#secret").value = "";
-  $("#preview").open = false;
   showResume();
   $("#token").value = i.key;
   $("#path").textContent = i.path;
@@ -259,17 +426,26 @@ $("#done").onclick = async () => {
   prefs.close();
   notice("设置已保存");
 };
+let copiedTimer;
 prefs.onclose = () => {
+  $("#token").value = "";
+  delete $("#copy-token").dataset.copied;
   $("#secret").value = "";
 };
 $("#copy-token").onclick = async () => {
   await api("copy", { text: $("#token").value });
-  notice("配对码已复制");
+  $("#copy-token").dataset.copied = "true";
+  clearTimeout(copiedTimer);
+  copiedTimer = setTimeout(()=>delete $("#copy-token").dataset.copied, 2000);
 };
-$("#jobs").onclick = (e) => {
-  const b = e.target.closest("button");
-  if (b) openJob(rows.find((r) => r.id == b.dataset.id));
-};
+
+document.addEventListener("click", async event => {
+  const link = event.target.closest?.("a.job-link");
+  if (!link) return;
+  event.preventDefault();
+  await api("open", {url: link.href});
+}, true);
+
 async function openJob(r) {
   const opts = await api("settings");
   const queued = r.status === "queued";
@@ -279,13 +455,7 @@ async function openJob(r) {
       : ""
     : opts.image;
   const filename = r.task ? r.attachment : opts.filename;
-  const photo = image
-    ? '<details class="photo"><summary>查看图片简历 · ' +
-      esc(filename) +
-      '</summary><img alt="简历" src="data:image/jpeg;base64,' +
-      image +
-      '"></details>'
-    : "";
+  const photo = resumeThumbnail(image, filename);
 
   const edit = ["new", "draft"].includes(r.status);
   const btn = (op, label, primary = false) =>
@@ -297,15 +467,12 @@ async function openJob(r) {
     label +
     "</button>";
   drawer.innerHTML =
-    '<div class="bar"><em>' +
-    labels[r.status] +
-    "</em>" +
-    btn("close", "关闭 ×") +
-    '</div><div class="drawer-title-row"><h1>' +
-    esc(r.title) +
-    '</h1><button type="button" class="external-link" data-op="open" aria-label="在默认浏览器打开岗位"><svg viewBox="0 0 18 18" fill="none" aria-hidden="true"><path d="M7 4h-2.4C3.7 4 3 4.7 3 5.6v7.8c0 .9.7 1.6 1.6 1.6h7.8c.9 0 1.6-.7 1.6-1.6V11M10 3h5v5M15 3 8.2 9.8" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"/></svg></button></div><p>' +
+    '<div class="bar"><div class="drawer-title-row">' + avatar(r) +
+    '<h1></h1></div><em class="' + escAttr(r.status) + '">' +
+    labels[r.status] + "</em>" + btn("close", "关闭 ×") +
+    '</div><p>' +
     esc(
-      [r.company, r.location, r.experience, r.salary]
+      [r.company, r.location, r.experience || "经验待补全", displaySalary(r.salary)]
         .filter(Boolean)
         .join("　"),
     ) +
@@ -315,8 +482,9 @@ async function openJob(r) {
       : r.contacted === 0
         ? "页面显示可发起沟通"
         : "沟通状态未知，执行前将再次核对") +
-    '</p><div class="job-description"><h3>岗位详情</h3><pre>' +
-    esc(r.description || "等待扩展自动补全。也可点击标题旁的链接打开原岗位。") +
+    '</p><div class="job-description"><div class="bar"><h3>岗位详情</h3>' +
+    btn("prioritize_detail", "补采") + '</div><pre>' +
+    esc(r.description || "详情缺失，可手动补采或打开原岗位。") +
     '</pre></div><div class="bar"><h3>打招呼文案</h3>' +
     (edit ? btn("ai", "✧ AI 生成") : "") +
     "</div><textarea " +
@@ -367,10 +535,13 @@ async function openJob(r) {
     $("#checked").onchange = (e) => (send.disabled = !e.target.checked);
   }
 
-  field.value = r.confirmed ?? r.body;
+  field.value = r.confirmed ?? r.body ?? "";
   if (!drawer.open) drawer.showModal();
+  drawer.dataset.job = String(r.id);
+  updateDetail(r);
+  observeLogos(drawer);
   drawer.scrollTop = 0;
-  const dirty = () => edit && field.value !== r.body;
+  const dirty = () => edit && field.value !== (r.body ?? "");
   drawer.oncancel = (e) => {
     if (dirty() && !confirm("放弃未保存的修改？")) e.preventDefault();
   };
@@ -382,8 +553,27 @@ async function openJob(r) {
       drawer.requestClose();
       return;
     }
-    if (op === "open") {
-      await api("open", { url: r.url });
+    if (op === "prioritize_detail") {
+      if (collecting.has(r.id)) return;
+      const timer = setTimeout(() => {
+        if (collecting.get(r.id) !== timer) return;
+        collecting.delete(r.id);
+        const current = rows.find(row => row.id === r.id);
+        if (current && drawer.open && drawer.dataset.job === String(r.id)) {
+          updateDetail(current);
+          notice("信息尚未补齐，请检查扩展连接和 BOSS 登录状态后重试");
+        }
+      }, 20000);
+      collecting.set(r.id, timer);
+      updateDetail(rows.find(row => row.id === r.id) || r);
+      try {
+        await api("prioritize_detail", {id:r.id, ticket:crypto.randomUUID()});
+      } catch (error) {
+        clearTimeout(timer);
+        collecting.delete(r.id);
+        updateDetail(rows.find(row => row.id === r.id) || r);
+        notice(String(error));
+      }
       return;
     }
     const p = { id: r.id, body: field.value.trim() };
@@ -432,4 +622,19 @@ async function openJob(r) {
   };
 }
 load(true);
-setInterval(() => load(), 4000);
+const discover = $("#discover");
+async function discovery(enabled) {
+  if (discover.disabled) return;
+  discover.disabled = true;
+  try {
+    const active = await api("discovery", {enabled}) === true;
+    if (discover.getAttribute("aria-pressed") !== String(active)) window.renderToolbar(active);
+    if (enabled !== undefined)
+      notice(active ? "发现已开启，扩展将打开专用窗口。10 分钟后自动停止" : "发现已停止");
+  } finally {
+    discover.disabled = false;
+  }
+}
+discover.onclick = () => discovery(discover.getAttribute("aria-pressed") !== "true");
+discovery();
+setInterval(() => { load(); discovery(); }, 4000);

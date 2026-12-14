@@ -4,3 +4,6 @@ gen/
 .env
 .DS_Store
 *.app/
+extension/dev-reload.json
+node_modules/
+ui/inbox.js

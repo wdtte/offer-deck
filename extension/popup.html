@@ -32,11 +32,20 @@
   p {
     line-height: 1.6;
   }
+  details { border-top: 1px solid #dfe1e5; padding-top: 10px; }
+  summary { cursor: pointer; font-weight: 600; }
+  #log { max-height: 220px; overflow: auto; font-size: 12px; line-height: 1.6; }
+  #log div { padding: 7px 0; border-bottom: 1px solid #eee; }
+  #log small { display: block; font-size: inherit; color: #60656f; }
 </style>
 <h2><img src="icons/icon-32.png" alt="" />Offer Deck</h2>
 <input type="password" placeholder="输入 Mac App 配对码" /><button>
-  连接并开启采集
+  连接 Offer Deck
 </button>
 <p></p>
-<p>仅采集岗位并执行 Offer Deck 中逐条授权的投递。请在 App 的「待投递」核对并发送。</p>
+<p>在桌面端点击「发现」采集岗位。仅执行 Offer Deck 中逐条授权的投递。请在 App 的「待投递」核对并发送。</p>
+<details>
+  <summary>补采日志</summary>
+  <div id="log" tabindex="0"></div>
+</details>
 <script src="popup.js"></script>

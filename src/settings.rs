@@ -1,6 +1,7 @@
 use super::*;
 use base64::{engine::general_purpose::STANDARD, Engine};
-use security_framework::passwords::{get_generic_password, set_generic_password};
+use rusqlite::OptionalExtension;
+use security_framework::passwords::get_generic_password;
 use std::os::unix::fs::PermissionsExt;
 const SERVICE: &str = "local.jobdesk.app.llm";
 
@@ -43,25 +44,59 @@ pub fn save(db: &Connection, p: &V) -> ResultV {
         return Err("请填写模型和 HTTPS Base URL（本机可用 HTTP）".into());
     }
     let base = s("base").trim_end_matches('/');
+    let tx = db.unchecked_transaction()?;
     if !s("key").is_empty() {
-        set_generic_password(SERVICE, base, s("key").as_bytes())?
+        tx.execute(
+            "INSERT INTO model_keys(base,api_key) VALUES(?,?) ON CONFLICT(base) DO UPDATE SET api_key=excluded.api_key",
+            params![base, s("key")],
+        )?;
     }
-    db.execute(
+    tx.execute(
         "UPDATE preferences SET base=?,model=?,resume=?,image=?,filename=?",
         params![base, s("model"), s("resume"), s("image"), s("filename")],
     )?;
+    tx.commit()?;
     Ok(json!(true))
 }
-pub fn generate(db: &Connection, p: V, analysis: bool) -> ResultV {
+fn connection(db: &Connection) -> Result<(String,String,String,String),Box<dyn std::error::Error>> {
     let (url, model, resume): (String, String, String) =
         db.query_row("SELECT base,model,resume FROM preferences", [], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?))
         })?;
-    let key = match get_generic_password(SERVICE, &url) {
-        Ok(v) => String::from_utf8(v)?,
-        Err(e) if e.code() == -25300 => String::new(),
-        Err(e) => return Err(e.into()),
+    let stored: Option<String> = db
+        .query_row("SELECT api_key FROM model_keys WHERE base=?", [&url], |r| r.get(0))
+        .optional()?;
+    let key = match stored {
+        Some(key) => key,
+        None => match get_generic_password(SERVICE, &url) {
+            Ok(v) => String::from_utf8(v)?,
+            Err(e) if e.code() == -25300 => String::new(),
+            Err(e) => return Err(e.into()),
+        },
     };
+    Ok((url,model,resume,key))
+}
+
+pub fn chat(db: &Connection, p: V) -> ResultV {
+    let (url,model,_,key) = connection(db)?;
+    if url.is_empty() || model.is_empty() {
+        return Err("请先在偏好设置配置模型".into());
+    }
+    let mut req = ureq::AgentBuilder::new().redirects(0)
+        .timeout(Duration::from_secs(90)).build()
+        .post(&format!("{url}/chat/completions"));
+    if !key.is_empty() {
+        req = req.set("Authorization", &format!("Bearer {key}"));
+    }
+    let mut body = json!({"model":model,"messages":p["messages"]});
+    if p["tools"].is_array() {
+        body["tools"] = p["tools"].clone();
+    }
+    Ok(req.send_json(body)?.into_json()?)
+}
+
+pub fn generate(db: &Connection, p: V, analysis: bool) -> ResultV {
+    let (url,model,resume,key) = connection(db)?;
     let id = p["id"].as_i64().ok_or("请选择岗位")?;
     let (title, company, jd): (String, String, String) = db.query_row(
         "SELECT title,company,coalesce(description,'') FROM jobs WHERE id=?",
@@ -106,6 +141,9 @@ fn local_llm() {
     db.execute("INSERT INTO jobs(job_key,title,company,url,description) VALUES('j','开发','测试','url','Rust')",[]).unwrap();
     let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
     let base = format!("http://{}/v1", server.server_addr());
+    save(&db, &json!({"base":format!("{base}/"),"model":"demo","key":"test-only"})).unwrap();
+    save(&db, &json!({"base":"https://other.invalid","model":"demo","key":"other-only"})).unwrap();
+    assert!(!read(&db).unwrap().to_string().contains("other-only"));
     save(
         &db,
         &json!({"base":base,"model":"demo","resume":"Rust 简历"}),
@@ -118,6 +156,7 @@ fn local_llm() {
                 .unwrap()
                 .unwrap();
             assert_eq!(req.url(), "/v1/chat/completions");
+            assert!(req.headers().iter().any(|h| h.field.equiv("Authorization") && h.value.as_str() == "Bearer test-only"));
             let p: V = serde_json::from_reader(req.as_reader()).unwrap();
             assert_eq!(p["model"], "demo");
             assert!(p["messages"][1]["content"]

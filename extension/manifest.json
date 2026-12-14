@@ -8,7 +8,7 @@
     "48": "icons/icon-48.png",
     "128": "icons/icon-128.png"
   },
-  "permissions": ["storage", "scripting", "alarms"],
+  "permissions": ["storage", "scripting", "alarms", "webRequest"],
   "host_permissions": ["https://www.zhipin.com/*", "http://127.0.0.1/*"],
   "action": {
     "default_popup": "popup.html",

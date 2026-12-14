@@ -5,7 +5,7 @@ async function api(op, data = {}, token) {
     method: "POST",
     headers: { "X-Token": token || (await store.get("token")).token },
     body: JSON.stringify(data),
-    signal: AbortSignal.timeout(7000),
+    signal: AbortSignal.timeout(op === "detail_wait" ? 22000 : 7000),
   });
   if (!r.ok) throw Error("连接失败，请检查配对码和应用状态");
   return r.json();
@@ -31,8 +31,33 @@ function sync() {
   return syncing;
 }
 chrome.alarms.create("sync", { periodInMinutes: 1 });
-chrome.alarms.onAlarm.addListener(() => {
+async function checkReload() {
+  try {
+    const res = await fetch(chrome.runtime.getURL("dev-reload.json"), {cache:"no-store"});
+    const {id,port,expires} = await res.json();
+    if (expires < Date.now() || !/^[a-f0-9-]{36}$/.test(id) || !Number.isInteger(port)) return;
+    if ((await store.get("reloadId")).reloadId === id) {
+      if (reloading) return;
+      await fetch("http://127.0.0.1:" + port + "/" + id, {method:"POST"});
+      return;
+    }
+    const {running} = await store.get("running");
+    if (busy || reloading || running) return;
+    reloading = true;
+    await store.set({reloadId:id});
+    chrome.runtime.reload();
+  } catch {
+    // The local marker exists only while make reload is waiting.
+  }
+}
+let reloading = false;
+checkReload();
+chrome.runtime.onInstalled.addListener(checkReload);
+chrome.alarms.onAlarm.addListener(async () => {
+  await checkReload();
+  if (reloading) return;
   sync();
+  listenDetails();
   poll();
 });
 chrome.runtime.onMessage.addListener((m, s, reply) => {
@@ -42,46 +67,204 @@ chrome.runtime.onMessage.addListener((m, s, reply) => {
       await store.set({ ["pending-" + crypto.randomUUID()]: m.jobs });
       return sync();
     }
-    if (s.tab && m.op === "tick") return poll(s.tab.id);
+    if (s.tab && m.op === "tick") {
+      await checkReload();
+      listenDetails();
+      return poll();
+    }
     if (s.tab) return;
     if (m.op === "pair") {
       await api("ping", {}, m.token);
       await store.set({ token: m.token, status: "已连接，请刷新职位页" });
       await sync();
+      listenDetails();
     }
   })()
     .catch((e) => store.set({ status: String(e) }))
     .finally(() => reply(true));
   return true;
 });
-let busy = false,
-  nextDetail = 0;
-async function poll(tabId) {
-  if (busy) return;
+let busy = false, listening = false;
+async function logDetail(start, batch, diagnostic, item, failure) {
+  const reasons = {
+    login:"疑似登录页", verify:"疑似验证页", redirect:"目标岗位不符",
+    timeout:"请求超时", network:"网络请求失败", parse:"未解析到岗位",
+    read:"已解析", page:"页面未响应", unknown:"旧版页面未提供诊断",
+    unavailable:"岗位不可访问", http:({403:"拒绝访问",429:"请求限流",401:"需要登录"})[diagnostic.http] || "HTTP 错误",
+  };
+  const fields = {location:"城市", experience:"经验", salary:"薪资", description:"JD"};
+  const missing = item ? Object.keys(fields).filter(k => !item[k]?.trim()).map(k => fields[k]) : [];
+  const entry = {
+    start, batch, elapsed:Date.now()-start,
+    http:Number.isInteger(diagnostic.http) ? diagnostic.http : null,
+    redirected:!!diagnostic.redirected,
+    result:reasons[diagnostic.reason] || reasons.unknown, missing, failure,
+  };
+  const {detailLog = []} = await store.get("detailLog");
+  await store.set({detailLog:[entry, ...detailLog.slice(0,99)]});
+}
+const listUrl = "https://www.zhipin.com/web/geek/job";
+const slots = {};
+const matchesPage = (url, expected) => expected === listUrl
+  ? /^https:\/\/www\.zhipin\.com\/web\/geek\/jobs?\/?(?:[?#]|$)/.test(url)
+  : url?.split(/[?#]/)[0] === expected;
+
+chrome.webRequest.onHeadersReceived.addListener(event => {
+  for (const slot of Object.values(slots)) {
+    if (slot.id !== event.tabId) continue;
+    if (event.type === "main_frame" || [401,403,429].includes(event.statusCode))
+      slot.http = event.statusCode;
+    if ([401,403,429].includes(event.statusCode)) slot.denied = event.statusCode;
+  }
+}, {urls:["https://www.zhipin.com/*"], types:["main_frame","xmlhttprequest"]});
+
+async function owned(slot) {
+  const tab = await chrome.tabs.get(slot.id).catch(()=>null);
+  return tab && tab.windowId === slot.windowId &&
+    matchesPage(tab.url,slot.url) && (!tab.pendingUrl || matchesPage(tab.pendingUrl,slot.url));
+}
+async function release(kind, keep = false) {
+  const slot = slots[kind];
+  if (!slot) return;
+  delete slots[kind];
+  if (!keep && !slot.denied && await owned(slot))
+    await chrome.tabs.remove(slot.id).catch(()=>{});
+}
+async function navigate(kind, url) {
+  let slot = slots[kind];
+  if (!slot) {
+    const win = await chrome.windows.create({type:"popup",focused:false,url:"about:blank"});
+    const tab = win.tabs?.[0] || (await chrome.tabs.query({windowId:win.id}))[0];
+    if (!tab?.id) throw Error("missing tab");
+    slot = slots[kind] = {id:tab.id,windowId:win.id};
+  } else if (slot.denied || !await owned(slot)) {
+    throw Error("page changed");
+  }
+  slot.url = url;
+  slot.http = null;
+  await chrome.tabs.update(slot.id,{url});
+  return slot;
+}
+function blocked(reason, http) {
+  return {blocked:true,diagnostic:{reason,http,redirected:reason==="redirect"}};
+}
+async function rendered(kind, url) {
+  const list = kind === "list";
+  if (!list && !/^https:\/\/www\.zhipin\.com\/job_detail\/[\w-]+\.html$/.test(url))
+    return blocked("redirect");
+  try {
+    const slot = list && slots.list || await navigate(kind,url);
+    let partial;
+    for (let i=0;i<24;i++) {
+      await sleep(500);
+      if (slot.denied) return blocked("http",slot.denied);
+      const tab = await chrome.tabs.get(slot.id);
+      if (tab.windowId !== slot.windowId) return blocked("page");
+      if (tab.pendingUrl || tab.status !== "complete") continue;
+      if (!matchesPage(tab.url,url)) {
+        const path = tab.url && new URL(tab.url).pathname || "";
+        return blocked(/login|passport/.test(path) ? "login" :
+          /verify|captcha|security/.test(path) ? "verify" : "redirect",slot.http);
+      }
+      if (!list && [404,410].includes(slot.http))
+        return {unavailable:true,diagnostic:{reason:"unavailable",http:slot.http}};
+      if (slot.http >= 400) return blocked("http",slot.http);
+      const item = await chrome.tabs.sendMessage(slot.id,list ? {scan:true} : {renderedDetail:url})
+        .catch(()=>null);
+      if (item?.blocked) return blocked(item.diagnostic.reason,slot.http);
+      if (list && item?.scanned) return item;
+      if (!list && item?.title) {
+        if (!url.endsWith("/"+item.key+".html")) return blocked("redirect");
+        partial = {...item,diagnostic:{reason:"read",http:slot.http}};
+        if (item.description && item.experience && item.location && item.salary) return partial;
+      }
+    }
+    return partial || blocked("timeout",slot.http);
+  } catch {
+    return slots[kind]?.denied ? blocked("http",slots[kind].denied) : blocked("page");
+  }
+}
+async function halt(kind) {
+  await store.set({detailAfter:Date.now()+60000,status:"采集已停止，请检查专用窗口、登录或验证状态"});
+  await release(kind,true);
+  await api("discovery",{enabled:false});
+}
+async function listenDetails() {
+  if (listening || reloading) return;
+  listening = true;
+  try {
+    if (!(await store.get("token")).token) return;
+    while (!reloading) {
+      const active = await api("discovery");
+      if (!active) await release("list");
+      const {detailAfter = 0} = await store.get("detailAfter");
+      if (detailAfter > Date.now()) {
+        await sleep(Math.min(1000,detailAfter-Date.now()));
+        continue;
+      }
+      const task = await api("detail", {manualOnly:true, receipts:true});
+      const url = task?.url || task;
+      if (!url) {
+        await release("detail");
+        if (active) {
+          if (await api("scan") === true) {
+            const result = await rendered("list",listUrl);
+            if (result.blocked) await halt("list");
+          }
+          await sleep(1000);
+        } else {
+          await api("detail_wait");
+        }
+        continue;
+      }
+      const now = Date.now();
+      await store.set({detailAfter:now+5000});
+      const response = await rendered("detail", url);
+      const {diagnostic = {reason:"unknown"}, ...item} = response || {};
+      const valid = item.title && url.endsWith("/" + item.key + ".html");
+      let failure = "";
+      try {
+        if (item.blocked) {
+          await halt("detail");
+        } else if (item.unavailable) {
+          await store.set({status:"岗位不可访问，已跳过"});
+        } else if (valid) {
+          failure = "岗位同步失败";
+          await api("jobs",[item]);
+        } else {
+          await store.set({status:"未读取到岗位详情"});
+        }
+        if (task.ticket) {
+          failure = "回执失败";
+          await api("detail_done", {
+            ticket:task.ticket,unavailable:!!item.unavailable,result:item.blocked ? "blocked" : valid ? "read" : "empty"
+          });
+        }
+        failure = "";
+      } finally {
+        await logDetail(now, !!task.ticket, diagnostic, valid && item, failure).catch(()=>{});
+        if (!task.ticket || failure) await release("detail");
+        else if (!item.blocked) await sleep(1500);
+      }
+    }
+  } catch (error) {
+    await store.set({status:"补采连接中断，请检查 App 和扩展版本"});
+    await sleep(5000);
+  } finally {
+    await release("detail");
+    await release("list");
+    listening = false;
+    if (!reloading && (await store.get("token")).token) setTimeout(listenDetails,5000);
+  }
+}
+listenDetails();
+async function poll() {
+  if (busy || reloading) return;
   busy = true;
   try {
     if (!(await store.get("token")).token) return;
     const job = await api("claim_v2");
-    if (!job) {
-      if (tabId && Date.now() > nextDetail) {
-        nextDetail = Date.now() + 12000;
-        const url = await api("detail");
-        if (url) {
-          const item = await chrome.tabs
-            .sendMessage(tabId, { detail: url })
-            .catch(() => null);
-          if (item?.title && url.endsWith("/" + item.key + ".html"))
-            await api("jobs", [item]);
-          if(item?.description)await store.set({status:"已补充岗位详情 · "+new Date().toLocaleTimeString()});else {
-            nextDetail = Date.now() + 60000;
-            await store.set({
-              status: "详情暂不可读，已放慢采集。可在原网页浏览详情。",
-            });
-          }
-        }
-      }
-      return;
-    }
+    if (!job) return;
     await store.set({ running: true, status: job.title });
     let result;
     try {

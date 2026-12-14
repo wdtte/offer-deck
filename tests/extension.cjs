@@ -65,9 +65,112 @@ async function simulate(boss, prior, image) {
 })();
 
 const collect=fs.readFileSync("extension/collect.js","utf8")
-const parser=vm.runInNewContext(collect.slice(collect.indexOf("const key ="),collect.indexOf("setInterval"))+collect.slice(collect.indexOf("function detail("),collect.indexOf("chrome.runtime.onMessage"))+";detail",{document:{}})
+const parser=vm.runInNewContext(collect.slice(collect.indexOf("const key ="),collect.indexOf("function scanPage"))+collect.slice(collect.indexOf("function detail("),collect.indexOf("chrome.runtime.onMessage"))+";detail",{document:{}})
+const updates = [];
+const syncContacts = vm.runInNewContext(collect.slice(collect.indexOf("const observed"), collect.indexOf("let pendingPage"))+";syncContacts",
+  {chrome:{runtime:{sendMessage:m=>updates.push(JSON.parse(JSON.stringify(m.jobs)))}}});
+for (const contacted of [undefined,false,false,true,false,true])
+  syncContacts([{key:"j",title:"ignored",contacted}]);
+assert.deepEqual(updates,[[{key:"j",contacted:false}],[{key:"j",contacted:true}]]);
+const events = [];
+const syncChat = vm.runInNewContext(collect.slice(collect.indexOf("const observedChats"),collect.indexOf("function visibleContacts"))+";syncChat",
+  {location:{href:""},key:()=>undefined,chrome:{runtime:{sendMessage:m=>events.push(m.jobs[0])}}});
+const message = {matches:()=>false,querySelector:()=>null};
+const conversation = {dataset:{bossId:"abc"},querySelectorAll:q=>q.includes("job_detail")?[]:[message]};
+syncChat(conversation);
+assert.equal(events.length,0);
+conversation.dataset.jobId="j";
+syncChat(conversation);
+message.matches=q=>q.includes("item-myself") || q.includes("failed");
+syncChat(conversation);
+assert.equal(events.length,1);
+message.matches=q=>q.includes("item-myself") || q.includes("data-message-type");
+syncChat(conversation);
+syncChat(conversation);
+assert.deepEqual(events.map(x=>x.activity),["contact","resume"]);
 const detailDoc=label=>({querySelectorAll:()=>[],querySelector:q=>q.includes("h1")?{textContent:"开发"}:q.includes("btn-startchat")?{textContent:label,dataset:{bossId:"abc"}}:q.includes("job-sec-text")?{textContent:"完整 JD",querySelectorAll:()=>[]}:null})
 assert.equal(parser(detailDoc("继续沟通"),job.url).contacted,true)
 assert.equal(parser(detailDoc("立即沟通"),job.url).contacted,false)
 assert.equal(parser(detailDoc("未知"),job.url).contacted,undefined)
 assert.equal(parser(detailDoc("未知"),job.url).description,"完整 JD")
+const page = detailDoc("已沟通")
+page.querySelectorAll = () => ["学历不限","3-5年"].map(textContent => ({textContent}))
+const query = page.querySelector
+page.querySelector = q => q.includes(".job-salary") ? {textContent:"20-30K · 14薪"} : query(q)
+const parsed = parser(page,job.url)
+assert.equal(parsed.salary,"20-30K·14薪")
+assert.equal(parsed.experience,"3-5年")
+assert.equal(parsed.contacted,true)
+const hook = fs.readFileSync("extension/hook.js","utf8")
+let captured
+vm.runInNewContext(hook.slice(0,hook.indexOf("const send =")) +
+  "capture(payload)", {window:{postMessage:m=>captured=m.jobs[0]},location:{},
+  payload:{zpData:{jobDetail:{brandComInfo:{brandLogo:"//img.bosszhipin.com/acme.png"},jobInfo:{encryptId:"j",jobName:"开发",experience:103,
+    experienceDesc:"5年以上",salary:"30-40K",jobDescription:"岗位说明"},bossInfo:{hasChat:true}}}}})
+assert.equal(captured.description,"岗位说明")
+assert.equal(captured.logo,"//img.bosszhipin.com/acme.png")
+assert.equal(captured.salary,"30-40K")
+assert.equal(captured.experience,"5年以上")
+assert.equal(captured.contacted,true)
+
+async function checkDiagnostics() {
+  let waits=0, company="A", responseCode=200;
+  let tab, headers, created = 0, removed = 0, mismatch = false;
+  const chrome = {
+    windows:{create:async()=>{created++; return {id:7,tabs:[{id:10}]}}},
+    tabs:{
+      update:async(id,{url})=>{tab={id,url,status:"complete",windowId:7};headers({tabId:id,type:"main_frame",statusCode:responseCode})},
+      get:async()=>tab,
+      remove:async()=>{removed++},
+      sendMessage:async(id,m)=>m.scan ? {scanned:true} : {key:mismatch?"wrong":"j",title:"title",description:"JD",company,location:"B",experience:"C",salary:"D"}
+    },
+    webRequest:{onHeadersReceived:{addListener:fn=>headers=fn}}
+  };
+  const workspace = vm.runInNewContext(source.slice(source.indexOf("const listUrl ="),source.indexOf("async function halt("))+
+    ";({rendered,release,listUrl})",{chrome,URL,sleep:async()=>{waits++}});
+  const read=()=>workspace.rendered("detail",job.url);
+  assert.equal((await read()).diagnostic.reason,"read");
+  assert.equal((await read()).key,"j");
+  company="";
+  waits=0;
+  assert.equal((await workspace.rendered("detail",job.url)).key,"j");
+  assert.equal(waits,1);
+  waits=0;
+  await read();
+  assert.equal(waits,1);
+  assert.equal(created,1);
+  for (responseCode of [404,410]) {
+    assert.equal((await read()).unavailable,true);
+  }
+  responseCode=200;
+  assert.equal((await read()).key,"j");
+  mismatch=true;
+  assert.equal((await read()).blocked,true);
+  await workspace.release("detail");
+  assert.equal(removed,1);
+  assert.equal((await workspace.rendered("list",workspace.listUrl)).scanned,true);
+  tab.windowId=8;
+  await workspace.release("list");
+  assert.equal(removed,1);
+  const storage = {detailLog:Array(100).fill({})};
+  const log = vm.runInNewContext(source.slice(source.indexOf("async function logDetail"),source.indexOf("const listUrl ="))+";logDetail", {
+    store:{get:async()=>storage,set:async data=>Object.assign(storage,data)}
+  });
+  for (const status of [403,429]) {
+    await workspace.rendered("list",workspace.listUrl);
+    headers({tabId:10,type:"main_frame",statusCode:status});
+    const result=await workspace.rendered("list",workspace.listUrl);
+    assert.equal(result.blocked,true);
+    assert.equal(result.diagnostic.http,status);
+    await workspace.release("list");
+    assert.equal(removed,1);
+    await log(Date.now(),true,result.diagnostic,null,"");
+    assert.equal(storage.detailLog[0].result,status===429?"请求限流":"拒绝访问");
+  }
+  await log(Date.now(),false,{reason:"read"},{company:"private",url:job.url},"回执失败");
+  assert.equal(storage.detailLog.length,100);
+  assert.ok(storage.detailLog[0].missing.includes("JD"));
+  assert.ok(!JSON.stringify(storage).includes("private"));
+  assert.ok(!JSON.stringify(storage).includes(job.url));
+}
+checkDiagnostics().catch(error=>{console.error(error);process.exitCode=1});

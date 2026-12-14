@@ -1,4 +1,7 @@
 mod settings;
+mod logos;
+use std::sync::{Condvar, Mutex};
+static DETAIL_WAKE: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
 use rusqlite::{params, Connection};
 use serde_json::{json, Value as V};
 use std::{
@@ -14,7 +17,48 @@ struct App {
     path: PathBuf,
     key: String,
 }
+#[derive(Default)]
+struct Discovery {
+    until: Option<std::time::Instant>,
+    last: Option<std::time::Instant>,
+}
+impl Discovery {
+    fn control(&mut self, enabled: Option<bool>) -> V {
+        if enabled == Some(true) && self.update(None,false) == true { return json!(true); }
+        if enabled.is_some() {
+            *DETAIL_WAKE.0.lock().unwrap() = true;
+            DETAIL_WAKE.1.notify_one();
+        }
+        self.update(enabled,false)
+    }
+
+    fn update(&mut self, enabled: Option<bool>, scan: bool) -> V {
+        let now = std::time::Instant::now();
+        if let Some(start) = enabled {
+            self.until = start.then(|| now + Duration::from_secs(600));
+        }
+        let active = self.until.is_some_and(|end| end > now);
+        if scan {
+            let allow = active && self.last.map_or(true, |t| now.duration_since(t) >= Duration::from_secs(15));
+            if allow { self.last = Some(now); }
+            return json!(allow);
+        }
+        json!(active)
+    }
+}
+static DISCOVERY: std::sync::Mutex<Discovery> =
+    Mutex::new(Discovery { until: None, last: None });
+
 fn run(app: &App, op: &str, p: V) -> ResultV {
+    if matches!(op, "discovery" | "scan") {
+        let enabled = if op == "discovery" { p["enabled"].as_bool() } else { None };
+        let mut state = DISCOVERY.lock().unwrap();
+        if op == "scan" { return Ok(state.update(None, true)); }
+        if !p.is_object() || (p.get("enabled").is_some() && enabled.is_none()) {
+            return Err("expected {} or boolean enabled".into());
+        }
+        return Ok(state.control(enabled));
+    }
     let db = Connection::open(&app.path)?;
     db.busy_timeout(Duration::from_secs(5))?;
     db.execute_batch("PRAGMA foreign_keys=ON")?;
@@ -22,15 +66,18 @@ fn run(app: &App, op: &str, p: V) -> ResultV {
     let s = |k: &str| p[k].as_str().unwrap_or("").trim();
     let exec = |sql: &str| db.execute(sql, [id]);
     let n=match op{
+ "logo"=>return logos::read(&db,id),
  "settings"=>return settings::read(&db),
  "configure"=>return settings::save(&db,&p),
  "pdf"=>return settings::pdf(s("data")),
+ "agent_chat"=>return settings::chat(&db,p),
  "ai"|"analysis"=>return settings::generate(&db,p,op=="analysis"),
  "info"=>return Ok(json!({"key":app.key,"path":app.path})),
  "list"=>{
- let mut q=db.prepare("SELECT json_object('id',id,'title',title,'company',company,'salary',salary,'location',location,'experience',experience,'description',description,'url',url,'date',collected_at,'body',body,'status',case when contacted=1 and status in ('new','draft') then 'contacted' else status end,'contacted',contacted,'analysis',analysis,'task',task,'attachment',(select filename from dispatch where dispatch.task=inbox.task),'authorized',(select authorized_until>unixepoch() from dispatch where dispatch.task=inbox.task),'confirmed',confirmed_body,'result',result_detail,'ready',recruiter_key IS NOT NULL) FROM inbox LEFT JOIN job_extra e ON e.job_id=inbox.id ORDER BY id DESC")?;
+ let mut q=db.prepare("SELECT json_object('id',id,'unavailable',EXISTS(SELECT 1 FROM detail_requests WHERE job_id=inbox.id AND result='unavailable'),'title',title,'company',company,'salary',salary,'location',location,'experience',experience,'description',description,'url',url,'date',collected_at,'body',body,'browserSeen',ba.first_seen,'resumeSeen',ba.resume_seen,'appSent',case when status='sent' then (select finished_at from deliveries where id=inbox.task) end,'status',case when ba.resume_seen is not null and status not in ('sending','review','sent') then 'sent' when contacted=1 and status in ('new','draft') then 'contacted' else status end,'contacted',contacted,'analysis',analysis,'task',task,'attachment',(select filename from dispatch where dispatch.task=inbox.task),'authorized',(select authorized_until>unixepoch() from dispatch where dispatch.task=inbox.task),'confirmed',confirmed_body,'result',result_detail,'ready',recruiter_key IS NOT NULL) FROM inbox LEFT JOIN job_extra e ON e.job_id=inbox.id LEFT JOIN browser_activity ba ON ba.job_id=inbox.id ORDER BY id DESC")?;
  let mut rows=vec![];
  for row in q.query_map([],|r|r.get::<_,String>(0))?{rows.push(serde_json::from_str::<V>(&row?)?)}
+ logos::attach(&db,&mut rows)?;
  return Ok(V::Array(rows))
  },
  "jobs"=>{
@@ -38,22 +85,73 @@ fn run(app: &App, op: &str, p: V) -> ResultV {
  for j in p.as_array().ok_or("invalid jobs")?{
  let f=|k:&str|j[k].as_str().unwrap_or("").trim();
  let key=f("key");
- if key.is_empty()||!key.bytes().all(|c|c.is_ascii_alphanumeric()||b"_-".contains(&c))||f("title").is_empty(){continue}
+ if key.is_empty() && !f("logo").is_empty() {
+   logos::register(&db,f("company"),f("logo"))?;
+   continue
+ }
+ if key.is_empty()||!key.bytes().all(|c|c.is_ascii_alphanumeric()||b"_-".contains(&c)){continue}
+ let activity = f("activity");
+ if !activity.is_empty() {
+   if !matches!(activity,"contact"|"resume") || f("boss").is_empty() || !f("title").is_empty() {continue}
+   let matched:bool = db.query_row(
+     "SELECT EXISTS(SELECT 1 FROM jobs WHERE platform='boss' AND job_key=? AND recruiter_key=?)",
+     params![key,f("boss")],|r|r.get(0))?;
+   if !matched {continue}
+ }
+ if !f("title").is_empty(){
  db.execute("INSERT INTO jobs(job_key,url,title,company,salary,location,experience,description,recruiter_key) VALUES(?,?,?,?,?,?,?,?,nullif(?,'')) ON CONFLICT(platform,job_key) DO UPDATE SET last_seen_at=CURRENT_TIMESTAMP,title=excluded.title,company=coalesce(nullif(excluded.company,''),company),salary=coalesce(nullif(excluded.salary,''),salary),location=coalesce(nullif(excluded.location,''),location),experience=coalesce(nullif(excluded.experience,''),experience),description=coalesce(nullif(excluded.description,''),description),recruiter_key=coalesce(excluded.recruiter_key,recruiter_key)",params![key,format!("https://www.zhipin.com/job_detail/{key}.html"),f("title"),f("company"),f("salary"),f("location"),f("experience"),f("description"),f("boss")])?;
- if let Some(contact)=j["contacted"].as_bool(){
- db.execute("INSERT INTO job_extra(job_id,contacted) SELECT id,? FROM jobs WHERE job_key=? ON CONFLICT(job_id) DO UPDATE SET contacted=max(coalesce(contacted,0),excluded.contacted)",params![contact,key])?;
- if contact { db.execute("UPDATE deliveries SET state='cancelled' WHERE job_id=(SELECT id FROM jobs WHERE job_key=?) AND state='queued'",[key])?; }
+ if !f("logo").is_empty() {
+   let company:String=db.query_row("SELECT company FROM jobs WHERE platform='boss' AND job_key=?",[key],|r|r.get(0))?;
+   logos::register(&db,&company,f("logo"))?;
+ }
+ }
+ let signal = if activity.is_empty() { j["contacted"].as_bool() } else { Some(true) };
+ if let Some(contact)=signal {
+ if contact {
+   db.execute("INSERT INTO browser_activity(job_id,resume_seen)
+     SELECT id,CASE WHEN ? THEN CURRENT_TIMESTAMP END FROM jobs WHERE platform='boss' AND job_key=?
+     ON CONFLICT(job_id) DO UPDATE SET resume_seen=excluded.resume_seen
+     WHERE browser_activity.resume_seen IS NULL AND excluded.resume_seen IS NOT NULL",
+     params![activity=="resume",key])?;
+ }
+ db.execute("INSERT INTO job_extra(job_id,contacted) SELECT id,? FROM jobs WHERE platform='boss' AND job_key=? ON CONFLICT(job_id) DO UPDATE SET contacted=excluded.contacted WHERE job_extra.contacted IS NULL OR (job_extra.contacted=0 AND excluded.contacted=1)",params![contact,key])?;
+ if contact { db.execute("UPDATE deliveries SET state='cancelled' WHERE job_id=(SELECT id FROM jobs WHERE platform='boss' AND job_key=?) AND state='queued'",[key])?; }
  }
  }
  tx.commit()?;1
  },
  "save"=>db.execute("INSERT INTO drafts(account_key,job_id,body) VALUES('local',?,?) ON CONFLICT DO UPDATE SET body=excluded.body,updated_at=CURRENT_TIMESTAMP",params![id,s("body")])?,
 
+ "prioritize_detail"=>{
+   let tx=db.unchecked_transaction()?;
+   db.execute("DELETE FROM detail_requests WHERE job_id=?",[id])?;
+   if !s("ticket").is_empty(){
+     db.execute("INSERT INTO detail_requests(job_id,ticket) VALUES(?,?)",params![id,s("ticket")])?;
+   }
+   db.execute("INSERT INTO job_extra(job_id,checked) VALUES(?,-unixepoch())
+     ON CONFLICT(job_id) DO UPDATE SET checked=excluded.checked",[id])?;
+   tx.commit()?;
+   *DETAIL_WAKE.0.lock().unwrap() = true;
+   DETAIL_WAKE.1.notify_one();
+   1
+ },
+ "detail_status"=>return Ok(db.query_row("SELECT result FROM detail_requests WHERE job_id=? AND ticket=?",params![id,s("ticket")],|r|r.get::<_,Option<String>>(0))?.into()),
+ "detail_cancel"=>db.execute("UPDATE job_extra SET checked=0 WHERE job_id=? AND checked<0 AND EXISTS(SELECT 1 FROM detail_requests WHERE job_id=? AND ticket=?)",params![id,id,s("ticket")]).map(|_|1)?,
+ "detail_done"=>db.execute("UPDATE detail_requests SET result=CASE WHEN ? AND ?='empty' THEN 'unavailable' ELSE ? END WHERE ticket=? AND result IS NULL AND ? IN ('read','empty','blocked')",params![p["unavailable"]==true,s("result"),s("result"),s("ticket"),s("result")])?,
  "detail"=>{
  let tx=db.unchecked_transaction()?;
  db.execute("INSERT OR IGNORE INTO job_extra(job_id) SELECT id FROM jobs",[])?;
- let row=db.query_row("UPDATE job_extra SET checked=unixepoch() WHERE job_id=(SELECT id FROM jobs JOIN job_extra ON job_id=id WHERE (coalesce(description,'')='' OR recruiter_key IS NULL OR contacted IS NULL) AND checked<unixepoch()-86400 ORDER BY (coalesce(description,'')='') DESC,id DESC LIMIT 1) RETURNING job_id",[],|r|r.get::<_,i64>(0));
- let result=match row{Ok(k)=>db.query_row("SELECT url FROM jobs WHERE id=?",[k],|r|r.get::<_,String>(0))?.into(),Err(rusqlite::Error::QueryReturnedNoRows)=>V::Null,Err(e)=>return Err(e.into())};
+ let row=db.query_row("UPDATE job_extra SET checked=unixepoch() WHERE job_id=(
+   SELECT id FROM jobs JOIN job_extra ON job_id=id
+   WHERE checked<0 ORDER BY checked ASC,id DESC LIMIT 1
+ ) RETURNING job_id",[],|r|r.get::<_,i64>(0));
+ let result=match row{Ok(k)=>{
+   let (url,ticket)=db.query_row("SELECT url,(SELECT ticket FROM detail_requests WHERE job_id=?1 AND result IS NULL) FROM jobs WHERE id=?1",[k],|r|Ok((r.get::<_,String>(0)?,r.get::<_,Option<String>>(1)?)))?;
+   if p["companyHint"] == true {
+     let known:bool = db.query_row("SELECT trim(coalesce(company,''))<>'' FROM jobs WHERE id=?", [k], |r| r.get(0))?;
+     json!({"url":url,"ticket":ticket,"hasCompany":known})
+   } else if p["receipts"]==true && ticket.is_some(){json!({"url":url,"ticket":ticket})}else{url.into()}
+ },Err(rusqlite::Error::QueryReturnedNoRows)=>V::Null,Err(e)=>return Err(e.into())};
  tx.commit()?;return Ok(result)
  },
  "confirm"=>{
@@ -136,7 +234,19 @@ fn main() {
  let mut body=String::new();
  let ok=req.headers().iter().any(|h|h.field.equiv("X-Token")&&h.value.as_str()==app.key);
  let op=req.url().trim_start_matches('/').to_string();
- let (code,out)=if ok&&matches!(op.as_str(),"jobs"|"detail"|"claim_v2"|"result"|"ping")&&req.body_length().unwrap_or(0)<4000000&&req.as_reader().read_to_string(&mut body).is_ok(){
+ if ok && op=="detail_wait" {
+   // Leave the HTTP loop available for uploads and delivery results.
+   std::thread::spawn(move || {
+     let (mut ready,_) = DETAIL_WAKE.1.wait_timeout_while(
+       DETAIL_WAKE.0.lock().unwrap(),Duration::from_secs(18),|v| !*v).unwrap();
+     let signal=std::mem::take(&mut *ready);
+     drop(ready);
+     let _=req.respond(tiny_http::Response::from_string(signal.to_string()));
+   });
+   continue;
+ }
+ let discovery_post = op == "discovery" && req.method() == &tiny_http::Method::Post;
+ let (code,out)=if ok&&(discovery_post||matches!(op.as_str(),"scan"|"jobs"|"detail"|"detail_done"|"claim_v2"|"result"|"ping"))&&req.body_length().unwrap_or(0)<4000000&&req.as_reader().read_to_string(&mut body).is_ok(){
  if op=="ping"{(200,json!(true))}else{match run(&app,if op=="claim_v2"{"claim"}else{&op},serde_json::from_str(&body).unwrap_or_default()){Ok(v)=>(200,v),Err(e)=>(400,json!(e.to_string()))}}
  }else{(403,V::Null)};
  let _=req.respond(tiny_http::Response::from_string(out.to_string()).with_status_code(code));
@@ -158,9 +268,30 @@ fn workflow() {
     let call = |op, p| run(&app, op, p).unwrap();
     let job = json!([{"key":"j","title":"工程师","experience":"3-5年","boss":"hr"}]);
     call("jobs", job.clone());
+    call("jobs",json!([{"company":"测试","logo":"//img.bosszhipin.com/a.png"}]));
+    call("jobs",json!([{"key":"j","title":"工程师","company":"测试"}]));
+    assert_eq!(call("list",V::Null)[0]["logo"],1);
+    call("jobs",json!([{"key":"j","title":"工程师","logo":"//img.bosszhipin.com/new.png"}]));
+    assert_eq!(call("list",V::Null)[0]["logo"],2);
     call("jobs", job);
     assert_eq!(call("list", V::Null).as_array().unwrap().len(), 1);
     assert_eq!(call("list", V::Null)[0]["experience"], "3-5年");
+    call("jobs", json!([{"key":"j","title":"工程师","description":"JD","contacted":false}]));
+    let mut discovery = Discovery::default();
+    assert_eq!(discovery.control(None), false);
+    assert_eq!(discovery.control(Some(true)), true);
+    let until = discovery.until;
+    assert_eq!(discovery.control(Some(true)), true);
+    assert_eq!(discovery.until, until);
+    assert_eq!(discovery.control(Some(false)), false);
+    assert_eq!(discovery.update(None,true), false);
+    assert_eq!(discovery.control(Some(true)), true);
+    assert_eq!(discovery.update(None,true), true);
+    assert_eq!(discovery.update(None,true), false);
+    assert_eq!(discovery.update(Some(false),false), false);
+    assert_eq!(call("detail", V::Null), V::Null);
+    call("jobs", json!([{"key":"j","title":"工程师","salary":"20-30K"}]));
+    assert_eq!(call("list", V::Null)[0]["description"], "JD");
     let p = json!({"id":1,"body":"hello"});
     call("save", p.clone());
     assert_eq!(call("claim", V::Null), V::Null);
@@ -175,9 +306,24 @@ fn workflow() {
     call("sent", p);
     assert_eq!(call("list", V::Null)[0]["status"], "sent");
     call("jobs", json!([{"key":"next","title":"开发","boss":"abc"}]));
+    assert_eq!(call("detail",json!({"manualOnly":true})),V::Null);
+    call("prioritize_detail",json!({"id":1}));
+    assert_eq!(call("detail",json!({"manualOnly":true})),"https://www.zhipin.com/job_detail/j.html");
+    let batch=json!({"id":1,"ticket":"test"});
+    call("prioritize_detail",batch.clone());
+    let task = call("detail",json!({"manualOnly":true,"receipts":true,"companyHint":true}));
+    assert_eq!(task["ticket"],"test");
+    assert_eq!(task["hasCompany"],true);
+    assert_eq!(call("detail_status",batch.clone()),V::Null);
+    call("detail_done",json!({"ticket":"test","result":"empty"}));
+    assert_eq!(call("detail_status",batch.clone()),"empty");
+    call("prioritize_detail",batch.clone());
+    call("detail",json!({"receipts":true}));
+    call("detail_done",json!({"ticket":"test","result":"empty","unavailable":true}));
+    assert_eq!(call("detail_status",batch),"unavailable");
     assert_eq!(
         call("detail", V::Null),
-        "https://www.zhipin.com/job_detail/next.html"
+        V::Null
     );
     let q = json!({"id":2,"body":"你好","attach":true});
     call("save", q.clone());
@@ -192,10 +338,22 @@ fn workflow() {
     call("authorize", q.clone());
     call(
         "jobs",
-        json!([{"key":"next","title":"开发","contacted":true}]),
+        json!([{"key":"next","contacted":true},{"key":"unseen","contacted":true}]),
     );
     assert_eq!(call("claim", V::Null), V::Null);
-    assert_eq!(call("list", V::Null)[0]["status"], "contacted");
+    call("jobs", json!([{"key":"next","contacted":false}]));
+    let rows = call("list", V::Null);
+    assert_eq!(rows.as_array().unwrap().len(), 2);
+    assert_eq!(rows[0]["title"], "开发");
+    assert_eq!(rows[0]["status"], "contacted");
+    call("jobs",json!([{"key":"next","boss":"wrong","activity":"resume"}]));
+    assert_eq!(call("list",V::Null)[0]["status"],"contacted");
+    call("jobs",json!([{"key":"next","boss":"abc","activity":"resume"}]));
+    call("jobs",json!([{"key":"next","boss":"abc","activity":"contact"}]));
+    let synced = call("list",V::Null);
+    assert_eq!(synced[0]["status"],"sent");
+    assert!(synced[0]["resumeSeen"].is_string());
+    assert!(synced[0]["task"].is_null());
     assert!(run(&app, "confirm", q).is_err());
     fs::remove_file(app.path).unwrap();
 }
