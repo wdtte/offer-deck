@@ -73,6 +73,7 @@ export const definitions = {
           "collected_at asc",
           "last_seen_at desc",
           "salary_min desc",
+          "activity",
         ])
         .optional(),
       limit: id.max(20).optional(),
@@ -83,6 +84,11 @@ export const definitions = {
     description: "仅在明确要求 BOSS 采集时读取一批并入库。推荐时两项传空，不传个人信息。忽略只查本地。",
     inputSchema: z.strictObject({ query: z.string().trim().max(80), city: z.string().trim().max(24) }),
     output: "已同步数、可申请数、来源、结果集",
+  },
+  refresh_recruiter_activity: {
+    description: "用户明确要求刷新招聘者活跃度时，通过 Chrome 扩展补采指定岗位。仅传岗位 ID，未更新时不得把历史记录当成最新状态。",
+    inputSchema: z.strictObject({ id }),
+    output: "岗位 ID、是否更新、活跃度及采集时间",
   },
   get_job: {
     description: "判断单个岗位时读取详情，勿遍历全库。可一次读取至多 5 个，max_chars 限制每条 JD。",

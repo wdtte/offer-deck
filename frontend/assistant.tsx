@@ -2,6 +2,8 @@ import { modelHistory, recorder, type TraceContext, type ConfirmTrace } from "./
 import { clip, toolError, requestedIgnore, needsConfirmation } from "./job-tools";
 import { AgentSettings, readPrompt, preferenceKey } from "./agent-settings";
 import { definitions, type ToolName } from "./tool-definitions";
+import { refreshRecruiterActivity } from "./job-drawer";
+import { localMinute } from "./recruiter";
 import { localDate, renderPrompt, rules } from "./prompt";
 import { labels, phase, useConfirmation, PlanTable, type Plan } from "./agent-actions";
 import * as React from "react";
@@ -74,7 +76,8 @@ import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "@/componen
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { cn } from "./cn";
 
-type Job = {
+import { recruiter, type Recruiter } from "./recruiter";
+type Job = Recruiter & {
   id: number;
   title: string;
   company: string;
@@ -82,6 +85,8 @@ type Job = {
   salary: string;
   experience: string;
   maybe_expired?: number;
+  collectedMinute?: string;
+  activityMinute?: string;
   url: string;
   status: string;
   ready: boolean;
@@ -856,7 +861,7 @@ export function Assistant({
                 : {}),
               items: data.rows
                 .slice(0, args.limit ?? 10)
-                .map(({ id, title, company, salary, location, status, maybe_expired }: Job) => ({
+                .map(({ id, title, company, salary, location, status, maybe_expired, activityLabel, collectedMinute, activityMinute }: Job) => ({
                   id,
                   title,
                   company,
@@ -864,6 +869,9 @@ export function Assistant({
                   location,
                   status,
                   maybe_expired,
+                  activityLabel,
+                  collectedMinute,
+                  activityMinute,
                 })),
             };
           }
@@ -894,6 +902,14 @@ export function Assistant({
             present(data, args.mode);
             setHint(args.highlight_reason || "");
             return { mode: args.mode, total: data.total, result_set_id: key };
+          }
+          if (name === "refresh_recruiter_activity") {
+            if (!/(刷新|更新|补采|重查|重新查|实时|最新)/.test(input) || !/(活跃|在线)/.test(input))
+              throw Error("请明确要求刷新招聘者活跃度");
+            const { detail, updated } = await refreshRecruiterActivity(args.id);
+            signal.throwIfAborted();
+            return { id: args.id, updated, activityLabel: detail.activityLabel || "未知",
+              activityMinute: localMinute(detail.observedAt) };
           }
           if (name === "get_job") {
             const ids: number[] = args.ids ?? (args.id ? [args.id] : []);
@@ -1021,7 +1037,8 @@ export function Assistant({
                 execute: (args: any, { toolCallId }: { toolCallId: string }) => {
                   const cacheKey = JSON.stringify([name, args]);
                   const once =
-                    name === "discover_jobs" || name === "application_plan" || "dry_run" in args;
+                    name === "discover_jobs" || name === "refresh_recruiter_activity" ||
+                    name === "application_plan" || "dry_run" in args;
                   const hit = once ? cached.get(cacheKey) : undefined;
                   const out = chain.then(() =>
                     trace(
@@ -1051,7 +1068,7 @@ export function Assistant({
           abortSignal: signal,
           tools,
           messages: modelHistory(history, traces, definitions),
-          system: renderPrompt(readPrompt(), context) + rules,
+          system: renderPrompt(readPrompt(), context) + rules + "\n推荐优先考虑岗位匹配度，同等匹配优先在线、今日、3日内、7日内活跃的招聘者。匹配和活跃等级相同时优先活跃度采集时间 activityMinute 更新的岗位，其次比较岗位首次采集时间 collectedMinute。采集时间不是招聘者最后上线时间。默认不推荐超过7天未活跃的岗位。activityLabel 未知或已过期时说明需核实，不得推断在线。",
           maxRetries: 0,
           stopWhen: stepCountIs(16),
           prepareStep: () => {
@@ -1781,6 +1798,7 @@ export function Assistant({
                               <small>
                                 #{j.id} · {j.company} {phase(j.status)}{" "}
                                 {j.maybe_expired ? " · 可能失效" : ""}
+                                {" · " + recruiter(j)}
                               </small>
                               {page === "pool" && (
                                 <Button

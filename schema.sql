@@ -102,6 +102,22 @@ BEGIN
   SELECT RAISE(ABORT, 'Invalid delivery state transition');
 END;
 
+CREATE TABLE IF NOT EXISTS recruiter_profiles(
+ job_id INTEGER PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
+ display_name TEXT, role TEXT, activity TEXT, observed_at INTEGER
+);
+CREATE TRIGGER IF NOT EXISTS recruiter_changed AFTER UPDATE OF recruiter_key ON jobs
+ WHEN OLD.recruiter_key IS NOT NULL AND OLD.recruiter_key IS NOT NEW.recruiter_key
+ BEGIN DELETE FROM recruiter_profiles WHERE job_id=NEW.id; END;
+CREATE VIEW IF NOT EXISTS recruiter_activity AS
+ SELECT job_id,display_name,role,observed_at,
+ CASE WHEN activity IS NULL THEN '未知'
+ WHEN date(observed_at,'unixepoch','localtime') != date('now','localtime')
+   OR (activity IN ('在线','刚刚活跃') AND observed_at<=unixepoch()-900)
+   OR (activity IN ('1小时内活跃','24小时内活跃') AND observed_at<=unixepoch()-3600) THEN '已过期'
+ ELSE activity END activity_label
+ FROM recruiter_profiles;
+
 CREATE VIEW IF NOT EXISTS inbox AS
 SELECT j.*,t.confirmed_body,t.result_detail,t.id task,t.filename,t.authorized_until,t.finished_at,
  CASE WHEN t.state IN ('sending','review','sent') THEN t.state

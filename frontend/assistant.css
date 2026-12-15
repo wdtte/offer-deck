@@ -401,3 +401,19 @@ html, body, #root {
     }
   }
 }
+@keyframes progress-slide {
+  from { transform: translateX(-100%); }
+  to { transform: translateX(300%); }
+}
+
+[data-slot="progress-indicator"][data-indeterminate] {
+  max-width: 33.333%;
+  animation: progress-slide 1.6s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  [data-slot="progress-indicator"][data-indeterminate] {
+    animation: none;
+    transform: translateX(100%);
+  }
+}

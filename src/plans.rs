@@ -19,9 +19,9 @@ const ROWS:&str = "WITH work(job,session,item,day,priority,phase,greeting,task) 
  WHERE q.account_key='local' AND q.state!='cancelled'
 )
 SELECT json_object('id',j.id,'session',w.session,'source',s.title,'item',w.item,'date',w.day,
- 'title',j.title,'company',j.company,'salary',j.salary,'body',coalesce(w.greeting,j.body),'draft',j.body,
+ 'recruiterName',r.display_name,'recruiterRole',r.role,'activityLabel',coalesce(r.activity_label,'未知'),'title',j.title,'company',j.company,'salary',j.salary,'body',coalesce(w.greeting,j.body),'draft',j.body,
  'ready',j.recruiter_key IS NOT NULL,'authorized',j.status='queued' AND j.authorized_until>unixepoch(),'status',w.phase)
-FROM work w JOIN inbox j ON j.id=w.job LEFT JOIN assistant_sessions s ON s.id=w.session
+FROM work w JOIN inbox j ON j.id=w.job LEFT JOIN recruiter_activity r ON r.job_id=j.id LEFT JOIN assistant_sessions s ON s.id=w.session
 WHERE (w.task=j.task OR (j.task IS NULL AND (j.status IN ('new','draft') OR w.phase='done')))
  AND (?1 IS NULL OR (j.id=?1 AND w.session=?2 AND w.item IS ?3 AND w.phase IN ('candidate','planned')))
 ORDER BY CASE w.phase WHEN 'review' THEN 0 WHEN 'sending' THEN 1 WHEN 'queued' THEN 2

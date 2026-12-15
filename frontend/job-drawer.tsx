@@ -1,5 +1,5 @@
 import { useState, useRef, useEffect } from "react";
-import { ExternalLink, X } from "lucide-react";
+import { ExternalLink, RefreshCw, X } from "lucide-react";
 import { toast } from "sonner";
 import {
   Drawer,
@@ -31,7 +31,9 @@ import { Resume } from "./preferences";
 import { Confirm } from "./shared";
 
 export const salary = (s: string) => (s && !/[\ue000-\uf8ff]/.test(s) ? s : "待补全");
-type Detail = {
+import { localMinute, recruiter, activityWarning, type Recruiter } from "./recruiter";
+type Detail = Recruiter & {
+  date?: string;
   id: number;
   title: string;
   url: string;
@@ -87,11 +89,29 @@ async function collect(id: number, stop = () => false) {
     await new Promise((resolve) => setTimeout(resolve, 500));
     const result = await call("detail_status", p);
     if (result === "blocked") throw Error("补采已暂停，请查看扩展日志");
-    if (result) return;
+    if (result) return result;
   }
   await call("detail_cancel", p);
   if (!stop()) throw Error("未收到补采回执，请检查扩展配对和登录状态");
 }
+const pendingActivity = new Map<number, Promise<{ detail: Detail; updated: boolean }>>();
+
+export function refreshRecruiterActivity(id: number) {
+  const pending = pendingActivity.get(id);
+  if (pending) return pending;
+  const request = (async () => {
+    const previous: Detail = await call("job_detail", { id });
+    const observed = previous.observedAt;
+    const result = await collect(id);
+    const detail: Detail = await call("job_detail", { id });
+    refreshJobs();
+    const updated = result === "read" && !!detail.observedAt && detail.observedAt !== observed;
+    return { detail, updated };
+  })().finally(() => pendingActivity.delete(id));
+  pendingActivity.set(id, request);
+  return request;
+}
+
 export function Batch({ query, count }: { query: object; count: number }) {
   const [open, show] = useState(false);
   const [running, start] = useState(false);
@@ -160,6 +180,26 @@ export function JobDrawer({ id, showApplication, close }: JobDrawerProps) {
   const [checked, check] = useState(false);
   const [busy, lock] = useState(false);
   const [discard, ask] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+  const [activityStatus, setActivityStatus] = useState("");
+  const [attempt, retry] = useState(0);
+  const loaded = row?.id === id;
+  useEffect(() => {
+    if (!loaded) return;
+    let live = true;
+    setRefreshing(true);
+    setActivityStatus("正在刷新招聘者活跃度");
+    refreshRecruiterActivity(id).then(({ detail, updated }) => {
+      if (!live) return;
+      set(detail);
+      setActivityStatus(updated ? "活跃度已更新" : "本次未获取到新的活跃度");
+    }).catch((error) => {
+      if (live) setActivityStatus("刷新失败，" + String(error));
+    }).finally(() => {
+      if (live) setRefreshing(false);
+    });
+    return () => { live = false; };
+  }, [id, loaded, attempt]);
   const [error, warn] = useState("");
   useEffect(() => {
     let live = true;
@@ -295,7 +335,7 @@ export function JobDrawer({ id, showApplication, close }: JobDrawerProps) {
                   <Button
                     variant="outline"
                     size="sm"
-                    disabled={busy}
+                    disabled={busy || refreshing}
                     onClick={() => action("collect")}
                   >
                     补采
@@ -311,6 +351,22 @@ export function JobDrawer({ id, showApplication, close }: JobDrawerProps) {
                   ))}
                 </div>
               )}
+              <div className="flex flex-col gap-1">
+                <div className="flex items-center gap-2">
+                  <span className="min-w-0 flex-1 wrap-anywhere">招聘者 · {recruiter(row)}</span>
+                  <Button variant="ghost" size="sm" disabled={refreshing || busy}
+                    aria-label="刷新招聘者活跃度" onClick={() => retry(n => n + 1)}>
+                    {refreshing ? <Spinner /> : <RefreshCw data-icon="inline-start" />}
+                    刷新活跃度
+                  </Button>
+                </div>
+                <small className="block text-muted-foreground">
+                  岗位采集于 {localMinute(row.date)}
+                  {row.observedAt && " · 活跃度采集于 " + localMinute(row.observedAt)}
+                </small>
+                <small role="status" className="text-muted-foreground">{activityStatus}</small>
+              </div>
+              {showApplication && activityWarning(row) && <Alert><AlertDescription>{activityWarning(row)}</AlertDescription></Alert>}
               <JobDescription description={row.description} />
               <Separator />
               <p className="text-muted-foreground">

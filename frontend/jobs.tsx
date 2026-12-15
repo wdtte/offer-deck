@@ -39,7 +39,9 @@ function pageNumbers(current: number, total: number) {
   return [1, null, current - 1, current, current + 1, null, total];
 }
 
-type Row = {
+import { ArrowDown, ArrowUpDown } from "lucide-react";
+import { localMinute, recruiter, type Recruiter } from "./recruiter";
+type Row = Recruiter & {
   id: number;
   url: string;
   title: string;
@@ -67,7 +69,8 @@ const initial = {
   q: "",
   page: 1,
   size: 20,
-  filters: { location: "", experience: "", detail: "" },
+  activeFirst: false,
+  filters: { activity: "默认", location: "", experience: "", detail: "" },
 };
 const states = [
   "new",
@@ -124,10 +127,16 @@ function Company({ row }: { row: Row }) {
   );
 }
 export function Jobs({
+  discover,
+  toggle,
+  onDiscoveryStart,
   active,
   inspect,
   outbox,
 }: {
+  discover: boolean;
+  toggle: (running: boolean) => void;
+  onDiscoveryStart: () => void;
   active: boolean;
   inspect: (id: number) => void;
   outbox: number;
@@ -136,7 +145,6 @@ export function Jobs({
   const [page, display] = useState<Page>();
   const [error, warn] = useState("");
   const [checked, select] = useState<Set<number>>(new Set());
-  const [discover, toggle] = useState(false);
   const [busy, lock] = useState(false);
   const search = useRef<HTMLInputElement>(null);
   const list = useRef<HTMLDivElement>(null);
@@ -157,6 +165,7 @@ export function Jobs({
   }, [outbox]);
   useEffect(() => {
     if (!active) return;
+    let minute = 0;
     let version: number | undefined;
     let authorized = false;
     let live = true;
@@ -176,7 +185,8 @@ export function Jobs({
         const [next, running] = await Promise.all([call("inbox_version"), call("discovery")]);
         if (!live || id !== request.current) return;
         toggle(running === true);
-        if (!force && version === next && !authorized) return;
+        if (Math.floor(Date.now() / 60000) === minute && !force && version === next && !authorized) return;
+        minute = Math.floor(Date.now() / 60000);
         const data: Page = await call("inbox_page", query);
         if (!live || id !== request.current) return;
         if (data.page !== query.page) {
@@ -283,6 +293,21 @@ export function Jobs({
       header: "公司",
       cell: ({ row }) => <Company key={row.original.logo} row={row.original} />,
     },
+    {
+      id: "recruiter",
+      header: () => (
+        <Button variant="ghost" size="sm" aria-pressed={query.activeFirst}
+          onClick={() => filter({ activeFirst: !query.activeFirst })}>
+          招聘者活跃度 {query.activeFirst ? <ArrowDown /> : <ArrowUpDown />}
+        </Button>
+      ),
+      cell: ({ row }) => (
+        <div className="max-w-48 whitespace-normal wrap-anywhere" title={recruiter(row.original)}>
+          <div>{row.original.activityLabel || "未知"}{row.original.observedAt && <small className="ml-1 text-muted-foreground" title={"活跃度采集于 " + localMinute(row.original.observedAt)}>{localMinute(row.original.observedAt).slice(5)}</small>}</div>
+          <small className="text-muted-foreground">{[row.original.recruiterName, row.original.recruiterRole].filter(Boolean).join(" · ")}</small>
+        </div>
+      ),
+    },
     { accessorKey: "salary", header: "薪资", cell: ({ row }) => salary(row.original.salary) },
     {
       accessorKey: "location",
@@ -303,7 +328,7 @@ export function Jobs({
         </Badge>
       ),
     },
-    { accessorKey: "date", header: "采集日期", cell: ({ row }) => row.original.date?.slice(0, 10) },
+    { accessorKey: "date", header: "采集时间", cell: ({ row }) => localMinute(row.original.date) },
   ];
   const table = useReactTable({
     data: rows,
@@ -350,7 +375,14 @@ export function Jobs({
         <Button
           variant="outline"
           disabled={busy}
-          onClick={() => act(async () => toggle(await call("discovery", { enabled: !discover })))}
+          onClick={() =>
+            act(async () => {
+              const running = await call("discovery", { enabled: !discover });
+              toggle(running);
+              if (running === discover) throw Error(discover ? "停止发现失败" : "未能启动推荐采集");
+              if (running) onDiscoveryStart();
+            })
+          }
         >
           {discover ? <Square data-icon="inline-start" /> : <Compass data-icon="inline-start" />}
           {discover ? "停止发现" : "发现推荐"}
@@ -382,6 +414,12 @@ export function Jobs({
         {choice("location", "全部城市", page?.options.city)}
         {choice("experience", "全部经验", page?.options.exp)}
         {choice("detail", "岗位详情", ["待补采", "已补齐", "不可访问"])}
+        <Choice label="招聘者活跃度" value={query.filters.activity}
+          options={{ 默认: query.folder === "all" ? "隐藏超7天未活跃" : "全部活跃度", 全部: "不限活跃度",
+            在线: "在线", 刚刚活跃: "刚刚活跃", "1小时内活跃": "1小时内活跃", "24小时内活跃": "24小时内活跃",
+            今日活跃: "今日活跃", "3日内活跃": "3日内活跃", "7日内活跃": "7日内活跃",
+            超过7天未活跃: "超过7天未活跃", 未知: "未知", 已过期: "已过期" }}
+          onChange={(activity) => filter({ filters: { ...query.filters, activity } })} />
         <Button
           variant="outline"
           size="icon"

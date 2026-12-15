@@ -12,6 +12,12 @@ function record(jobs, upload = true) {
     if (!j.title || !j.key) continue;
     const item = found.get(j.key) || {},
       before = JSON.stringify(item);
+    if ((j.boss && item.boss && j.boss !== item.boss) ||
+        (j.recruiterName && item.recruiterName && j.recruiterName !== item.recruiterName)) {
+      delete item.recruiterName;
+      delete item.recruiterRole;
+      delete item.recruiterActivity;
+    }
     if (company && item.company !== company) delete item.logo;
     if (!company && typeof j.logo === "string" && j.logo.length < 2048 && !j.logo.startsWith("data:"))
       item.logo = j.logo;
@@ -24,6 +30,9 @@ function record(jobs, upload = true) {
       "experience",
       "description",
       "boss",
+      "recruiterName",
+      "recruiterRole",
+      "recruiterActivity",
     ])
       if (typeof j[k] === "string" && j[k].trim()) {
         if (k === "salary" && /[\ue000-\uf8ff]/.test(j[k])) continue;
@@ -65,6 +74,8 @@ window.addEventListener("message", (e) => {
     if (location.pathname.startsWith("/web/geek/job") && onSearchPage()) leftRecommendations = true;
     if (location.pathname.startsWith("/web/geek/job"))
       pendingPage = pendingPage.concat(e.data.jobs).slice(-500);
+    else if (location.pathname.startsWith("/job_detail/"))
+      pendingPage = pendingPage.concat(e.data.jobs.filter(job => job.key === key(location.href))).slice(-20);
   }
 });
 const key = (url) => url?.match(/job_detail\/([\w-]+)\.html/)?.[1];
@@ -145,23 +156,114 @@ function visibleContacts() {
   else if (link) contacts.push({key:key(link.href), contacted:communication(panel)});
   syncContacts(contacts);
 }
-function scanPage(once = false) {
-  record(pendingPage,!once);
+function advanceRecommendations(cards) {
+  const card = Array.from(cards).reverse().find(node => node.getClientRects().length);
+  if (!card) return;
+  // The loading sentinel can sit below the last card, inside a nested scroll pane.
+  const root = document.scrollingElement;
+  let pane = card.parentElement;
+  while (pane && pane !== root) {
+    if (pane.clientHeight && pane.scrollHeight > pane.clientHeight &&
+        /^(auto|scroll|overlay)$/.test(getComputedStyle(pane).overflowY)) break;
+    pane = pane.parentElement;
+  }
+  pane ||= root;
+  if (!pane) return;
+  const bottom = pane.scrollHeight - pane.clientHeight;
+  if (bottom <= 0) return;
+  pane.scrollTo({top: bottom, behavior: "instant"});
+}
+function recruiterFields(scope) {
+  const text = selector => scope.querySelector(selector)?.textContent?.trim();
+  const parts = text(".boss-name,.job-boss-info .name,.boss-info .name,.boss-info-attr .name")?.split(/[·丨|]/);
+  const activity = text(".boss-active-time,.boss-active,.boss-online-tag,.boss-online,.job-boss-info .active-time,.boss-info .active-time,.boss-name .active-time,.active-time")
+    || text(".boss-info-attr,.boss-info .name,.job-boss-info .name,.boss-name");
+  const label = activity?.replace(/\s+/g, "").match(/(?:超过7[天日]未活跃|(?:刚刚|今日|今天|昨日|昨天|本周|近?[37][天日]内?|\d+(?:分钟|小时|天)前)(?:活跃|在线)|^(?:当前)?在线$|^\d+(?:分钟|小时|天)前$)/)?.[0];
+  return {
+    recruiterName: text(".recruiter-name") || parts?.[0]?.replace(label || "", "").trim(),
+    recruiterRole: text(".boss-info .job-title,.boss-title,.recruiter-title") || parts?.[1]?.trim(),
+    recruiterActivity: label,
+  };
+}
+const cardSelector = ".job-card-wrapper,.job-card-wrap,.job-card-box,.job-card-container";
+const cardKey = c => key(c.href || c.querySelector('a[href*="job_detail"]')?.href);
+let feed = null;
+
+function intentTabs() {
+  // Restrict clicks to position(city) labels grouped beside the recommendation tab.
+  const visible = node => node.getClientRects().length && !node.closest(cardSelector);
+  for (const anchor of document.querySelectorAll('li,a,span,button,div,[role="tab"]')) {
+    if (anchor.childElementCount > 2 || anchor.textContent.trim() !== "推荐" || !visible(anchor)) continue;
+    let group = anchor.parentElement;
+    for (let depth = 0; group && group !== document.body && depth < 4; depth++, group = group.parentElement) {
+      if (group.querySelector(cardSelector)) break;
+      const tabs = new Map();
+      for (const el of group.querySelectorAll('li,a,button,span,div,[role="tab"]')) {
+        const label = el.textContent.trim();
+        if (!/^[^()（）\n]{1,48}[(（][^()（）\n]{1,24}[)）]$/.test(label) || !visible(el)) continue;
+        if (!(anchor.compareDocumentPosition(el) & 4) || el.closest('[disabled],[aria-disabled="true"],[target="_blank"]')) continue;
+        const link = el.closest("a[href]");
+        if (link && link.origin !== location.origin) continue;
+        tabs.set(label, el);
+      }
+      if (tabs.size) return [...tabs].map(([label, el]) => ({
+        label, el, selected: group.contains(el.closest(
+          '[aria-selected="true"],[aria-current="page"],.active,.selected,.current,.cur,.on,.is-active,[class$="-active"]'
+        ))
+      }));
+    }
+  }
+  return [];
+}
+
+function scanIntent() {
+  const tabs = intentTabs();
+  if (!tabs.length) return null;
+  const cards = [...document.querySelectorAll(cardSelector)].filter(c => c.getClientRects().length);
+  const ids = new Set(cards.map(cardKey).filter(Boolean));
+  const signature = [...ids].join(",");
+  let index = feed ? tabs.findIndex(t => t.label === feed.label) : 0;
+  if (index < 0) return {blocked:true,diagnostic:{reason:"redirect"}};
+  if (feed && tabs.length > 1 && (feed.rounds >= 4 || (feed.rounds && feed.last === signature))) {
+    index = (index + 1) % tabs.length;
+  }
+  const target = tabs[index];
+  if (feed?.label !== target.label) {
+    pendingPage = [];
+    feed = {label:target.label, rounds:0, last:null, previous:null};
+    if (!target.selected) {
+      feed.previous = signature;
+      target.el.click();
+      return null;
+    }
+  }
+  if (!target.selected) return null;
+  if (ids.size ? feed.previous === signature : !document.querySelector(".job-list-empty,.job-empty,.search-job-result .empty")) return null;
+  feed.previous = null;
+  feed.last = signature;
+  feed.rounds++;
+  scanPage(false, ids);
+  advanceRecommendations(cards);
+  return {scanned:true};
+}
+
+function scanPage(once = false, ids) {
+  record(ids ? pendingPage.filter(j => ids.has(j.key)) : pendingPage,!once);
   pendingPage = [];
   const jobs = [];
-  for (const box of document.querySelectorAll(".company-info,.company-item,.sider-company,.company-info-box,.company-card")) {
+  if (!ids) for (const box of document.querySelectorAll(".company-info,.company-item,.sider-company,.company-info-box,.company-card")) {
     const logo = companyLogo(box);
     const name = box.querySelector(".company-name,.brand-name,h3 a,a[href*='/gongsi/'][title]");
     const company = name?.textContent.trim() || name?.title;
     if (company && logo) jobs.push({ company, logo });
   }
-  for (const c of document.querySelectorAll(
-    ".job-card-wrapper,.job-card-wrap,.job-card-box,.job-card-container",
-  )) {
+  for (const c of document.querySelectorAll(cardSelector)) {
+    if (ids && !c.getClientRects().length) continue;
     const text = (q) => c.querySelector(q)?.textContent.trim();
     jobs.push({
-      key: key(c.href || c.querySelector('a[href*="job_detail"]')?.href),
+      key: cardKey(c),
       title: text(".job-name"),
+      ...recruiterFields(c),
       contacted: communication(c),
       salary: salary(c),
       company: text(".company-name,.boss-name .company,.brand-name,.company-info h3"),
@@ -179,7 +281,7 @@ function scanPage(once = false) {
     const selected = url && detail(panel, url);
     if (selected) jobs.push(selected);
   }
-  record(jobs,!once);
+  record(ids ? jobs.filter(j => ids.has(j.key)) : jobs,!once);
 }
 function detail(doc, url) {
   const title = doc
@@ -201,6 +303,7 @@ function detail(doc, url) {
     company: doc.querySelector(".sider-company .company-info a[title],.sider-company .company-info .company-name,.job-detail-header .company-name")?.textContent.trim(),
     logo: companyLogo(doc.querySelector(".sider-company,.job-company") || doc.querySelector(".job-detail-header") || doc),
     experience: experience(doc),
+    ...recruiterFields(doc.querySelector(".job-boss-info,.job-boss,.job-detail-header") || doc),
     tags: skillTags(doc.querySelector(".job-detail-section,.job-sec,.job-detail") || doc),
     description: (desc?.innerText || desc?.textContent)?.trim(),
     boss:
@@ -209,6 +312,17 @@ function detail(doc, url) {
       doc.querySelector(".job-boss-info [data-boss-id]")?.dataset.bossId,
     contacted: communication(doc),
   };
+}
+function mergeDetailRecruiter(row, network) {
+  if (!row?.key) return row;
+  for (const item of network) {
+    if (item.key !== row.key || (row.boss && item.boss && row.boss !== item.boss)) continue;
+    if (row.recruiterName && item.recruiterName && row.recruiterName !== item.recruiterName) continue;
+    for (const field of ["recruiterActivity", "recruiterName", "recruiterRole"]) {
+      if (!row[field] && typeof item[field] === "string") row[field] = item[field].trim();
+    }
+  }
+  return row;
 }
 chrome.runtime.onMessage.addListener((m, sender, reply) => {
   if (!m.scan && !m.renderedDetail) return;
@@ -228,15 +342,12 @@ chrome.runtime.onMessage.addListener((m, sender, reply) => {
     }
     if (leftRecommendations || onSearchPage())
       return reply({blocked:true, diagnostic:{reason:"redirect"}});
-    scanPage();
-    const cards = document.querySelectorAll(".job-card-wrapper,.job-card-wrap,.job-card-box,.job-card-container");
-    cards[cards.length-1]?.scrollIntoView({block:"end",behavior:"instant"});
-    reply({scanned:true});
+    reply(scanIntent());
     return;
   }
   if (!key(location.href) || key(location.href) !== key(m.renderedDetail))
     return reply({blocked:true, diagnostic:{reason:"redirect"}});
-  reply(detail(document, location.href));
+  reply(mergeDetailRecruiter(detail(document, location.href), [...pendingPage].reverse()));
 });
 setInterval(() => {
   if (document.visibilityState === "visible" && chrome.runtime?.id)

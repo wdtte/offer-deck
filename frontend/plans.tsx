@@ -35,7 +35,8 @@ import { call, native, refreshJobs } from "./desktop";
 import { salary } from "./job-drawer";
 import { Choice, Confirm } from "./shared";
 
-type Row = {
+import { recruiter, activityWarning, type Recruiter } from "./recruiter";
+type Row = Recruiter & {
   id: number;
   session: string | null;
   source: string | null;
@@ -126,7 +127,7 @@ function Editor({ row, close }: { row: Row; close: () => void }) {
         <DialogHeader>
           <DialogTitle>{row.title}</DialogTitle>
           <DialogDescription>
-            {[row.company, salary(row.salary), row.source].filter(Boolean).join(" · ")}
+            {[row.company, salary(row.salary), row.source, recruiter(row)].filter(Boolean).join(" · ")}
           </DialogDescription>
         </DialogHeader>
         <FieldGroup>
@@ -174,7 +175,7 @@ function Editor({ row, close }: { row: Row; close: () => void }) {
             />
             <FieldDescription>
               {row.ready
-                ? "此处仅投递文字。如需附上简历，请在岗位详情中操作。"
+                ? (activityWarning(row) || "") + "此处仅投递文字。如需附上简历，请在岗位详情中操作。"
                 : "缺少招聘者信息，请打开岗位详情补采。"}
             </FieldDescription>
           </Field>
@@ -306,7 +307,7 @@ export function Plans({ inspect }: { inspect: (id: number) => void }) {
                     <span className="truncate">{r.title}</span>
                   </Button>
                   <FieldDescription className="truncate">
-                    {[r.company, salary(r.salary)].filter(Boolean).join(" · ")}
+                    {[r.company, salary(r.salary), recruiter(r)].filter(Boolean).join(" · ")}
                   </FieldDescription>
                   <FieldDescription className="sm:hidden">{r.date}</FieldDescription>
                 </TableCell>

@@ -14,11 +14,15 @@ pub fn version(app: &App) -> ResultV {
 
 pub(super) const BASE:&str="WITH base AS NOT MATERIALIZED (
  SELECT i.*, i.status AS state,
+ r.display_name,r.role,r.observed_at,coalesce(r.activity_label,'未知') activity_label,
+ CASE r.activity_label WHEN '在线' THEN 0 WHEN '刚刚活跃' THEN 0
+ WHEN '1小时内活跃' THEN 1 WHEN '24小时内活跃' THEN 1 WHEN '今日活跃' THEN 1 WHEN '3日内活跃' THEN 2
+ WHEN '7日内活跃' THEN 3 WHEN '超过7天未活跃' THEN 6 WHEN '已过期' THEN 5 ELSE 4 END activity_rank,
  coalesce(nullif(trim(location),''),'待补全') city,
  coalesce(nullif(trim(experience),''),'待补全') exp,
  coalesce(trim(description),'')<>'' has_jd,
  EXISTS(SELECT 1 FROM detail_requests WHERE job_id=i.id AND result='unavailable') unavailable
- FROM inbox i
+ FROM inbox i LEFT JOIN recruiter_activity r ON r.job_id=i.id
 )";
 const FILTER:&str=", scoped AS NOT MATERIALIZED (
  SELECT *,CASE WHEN unavailable THEN '不可访问'
@@ -28,6 +32,7 @@ const FILTER:&str=", scoped AS NOT MATERIALIZED (
  FROM base WHERE CASE WHEN ?1='all' THEN state!='ignored' ELSE state=?1 END
 ), hits AS NOT MATERIALIZED (
  SELECT * FROM scoped WHERE (?2='' OR city=?2) AND (?3='' OR exp=?3) AND (?4='' OR detail=?4)
+ AND CASE ?6 WHEN '' THEN 1 WHEN '全部' THEN 1 WHEN '默认' THEN ?1!='all' OR activity_rank!=6 ELSE activity_label=?6 END
  AND (?5='' OR instr(lower(concat_ws(' ',title,company,coalesce(location,''),coalesce(experience,''),
  (SELECT group_concat(tag,' ') FROM job_tags WHERE job_id=scoped.id))),lower(?5))>0)
 ) ";
@@ -71,7 +76,7 @@ pub fn query(db: &Connection, op: &str, p: &V) -> ResultV {
     }
     if op == "assistant_rows" {
         let sql=format!("{BASE} SELECT json_object('id',id,'title',title,'company',company,'location',location,
-          'experience',experience,'salary',salary,'body',body,'ready',recruiter_key IS NOT NULL,'url',url)
+          'activityLabel',activity_label,'recruiterName',display_name,'recruiterRole',role,'experience',experience,'salary',salary,'body',body,'ready',recruiter_key IS NOT NULL,'url',url)
           FROM base WHERE state IN ('new','draft')
           AND (?1 IS NULL OR id IN (SELECT value FROM json_each(?1)))
           AND (NOT EXISTS(SELECT 1 FROM json_each(?2,'$.titles')) OR EXISTS(SELECT 1 FROM json_each(?2,'$.titles') WHERE instr(lower(title),lower(value))))
@@ -95,6 +100,7 @@ pub fn query(db: &Connection, op: &str, p: &V) -> ResultV {
         f("experience"),
         f("detail"),
         p["q"].as_str().unwrap_or(""),
+        f("activity"),
     ];
     let prefix = format!("{BASE}{FILTER}");
     if op == "inbox_ids" {
@@ -143,11 +149,12 @@ pub fn query(db: &Connection, op: &str, p: &V) -> ResultV {
             .collect::<rusqlite::Result<Vec<_>>>()?);
     }
     let jobs=records(tx.prepare(&format!("{prefix} SELECT json_object('id',id,'title',title,'company',company,'url',url,
-      'location',location,'experience',experience,'salary',salary,'status',state,'date',collected_at,'unavailable',unavailable,
+      'location',location,'experience',experience,'salary',salary,'activityLabel',activity_label,'recruiterName',display_name,'recruiterRole',role,'status',state,'observedAt',observed_at,'date',collected_at,'unavailable',unavailable,
       'logo',(SELECT id FROM company_logos WHERE company=hits.company),
       'authorized',status='queued' AND authorized_until>unixepoch())
-      FROM hits ORDER BY id DESC LIMIT ?6 OFFSET ?7"))?,
-      params![args[0],args[1],args[2],args[3],args[4],size,(page-1)*size])?;
+      FROM hits ORDER BY CASE WHEN ?7 THEN activity_rank END,
+      CASE WHEN ?7 THEN observed_at/60 END DESC,CASE WHEN ?7 THEN substr(collected_at,1,16) END DESC,id DESC LIMIT ?8 OFFSET ?9"))?,
+      params![args[0],args[1],args[2],args[3],args[4],args[5],p["activeFirst"]==true,size,(page-1)*size])?;
     Ok(
         json!({"jobs":jobs,"page":page,"size":size,"count":n,"counts":counts,"total":total,"jd":jd,
         "missing":missing,"eligible":eligible,"options":options}),

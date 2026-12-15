@@ -65,6 +65,40 @@ async function simulate(boss, prior, image) {
 })();
 
 const collect=fs.readFileSync("extension/collect.js","utf8")
+{
+  const root = {clientHeight:600,scrollHeight:1800,scrollTo({top}) {this.top=top}};
+  const pane = {parentElement:root,clientHeight:400,scrollHeight:1200,overflowY:"auto",
+    scrollTo({top}) {this.top=top}};
+  const card = {parentElement:pane,getClientRects:()=>[{}]};
+  const advance = vm.runInNewContext(collect.slice(collect.indexOf("function advanceRecommendations"),
+    collect.indexOf("function scanPage"))+";advanceRecommendations",
+    {document:{scrollingElement:root},getComputedStyle:node=>node});
+  advance([card,{getClientRects:()=>[]}]);
+  assert.equal(pane.top,800);
+  assert.equal(root.top,undefined);
+  pane.scrollHeight+=600;
+  advance([card]);
+  assert.equal(pane.top,1400);
+  pane.overflowY="visible";
+  advance([card]);
+  assert.equal(root.top,1200);
+  advance([]);
+}
+{
+  const fields = vm.runInNewContext(collect.slice(collect.indexOf("function recruiterFields"),collect.indexOf("function scanPage"))+";recruiterFields");
+  const result = fields({querySelector:q=>q.startsWith(".boss-name,")?{textContent:"林女士·技术总监"}:q.includes(".boss-active-time")?{textContent:"今日活跃"}:null});
+  assert.equal(result.recruiterName,"林女士");
+  assert.equal(result.recruiterRole,"技术总监");
+  assert.equal(result.recruiterActivity,"今日活跃");
+  const merge = vm.runInNewContext(collect.slice(collect.indexOf("function mergeDetailRecruiter"),collect.indexOf("chrome.runtime.onMessage"))+";mergeDetailRecruiter");
+  const row = merge({key:"a",boss:"b"},[
+    {key:"c",boss:"b",recruiterActivity:"在线"},
+    {key:"a",boss:"d",recruiterActivity:"在线"},
+    {key:"a",boss:"b",recruiterActivity:"3日内活跃"}
+  ]);
+  assert.equal(row.recruiterActivity,"3日内活跃");
+  assert.equal(fields({querySelector:()=>({textContent:"不在线"})}).recruiterActivity,undefined);
+}
 const parser=vm.runInNewContext(collect.slice(collect.indexOf("const key ="),collect.indexOf("function scanPage"))+collect.slice(collect.indexOf("function detail("),collect.indexOf("chrome.runtime.onMessage"))+";detail",{document:{}})
 const updates = [];
 const syncContacts = vm.runInNewContext(collect.slice(collect.indexOf("const observed"), collect.indexOf("let pendingPage"))+";syncContacts",
@@ -105,11 +139,32 @@ assert.equal(parsed.salary,"20-30K·14薪")
 assert.equal(parsed.experience,"3-5年")
 assert.equal(parsed.contacted,true)
 const hook = fs.readFileSync("extension/hook.js","utf8")
+{
+  let selected = -1, keys = ["general"];
+  const clicks = [], batches = [];
+  const scan = vm.runInNewContext(collect.slice(collect.indexOf("let feed ="),collect.indexOf("function intentTabs")) +
+    collect.slice(collect.indexOf("function scanIntent"),collect.indexOf("function scanPage")) + ";scanIntent", {
+    cardSelector:"cards", cardKey:c=>c.id, pendingPage:[],
+    document:{querySelectorAll:()=>keys.map(id=>({id,getClientRects:()=>[1]}))},
+    intentTabs:()=>["Go","全栈","Java"].map((label,i)=>({label,selected:selected===i,
+      el:{click(){clicks.push(label);selected=i}}})),
+    advanceRecommendations(){}, scanPage:(_,ids)=>batches.push([...ids])
+  });
+  for (const label of ["Go","全栈","Java","Go"]) {
+    assert.equal(scan(),null);
+    assert.equal(scan(),null);
+    keys=[label];
+    assert.ok(scan().scanned);
+  }
+  assert.deepEqual(clicks,["Go","全栈","Java","Go"]);
+  assert.deepEqual(batches,clicks.map(label=>[label]));
+}
 let captured
 vm.runInNewContext(hook.slice(0,hook.indexOf("const send =")) +
   "capture(payload)", {window:{postMessage:m=>captured=m.jobs[0]},location:{},
   payload:{zpData:{jobDetail:{brandComInfo:{brandLogo:"//img.bosszhipin.com/acme.png"},jobInfo:{encryptId:"j",jobName:"开发",experience:103,
-    skills:["Golang","Redis"],experienceDesc:"5年以上",salary:"30-40K",jobDescription:"岗位说明"},bossInfo:{hasChat:true}}}}})
+    skills:["Golang","Redis"],experienceDesc:"5年以上",salary:"30-40K",jobDescription:"岗位说明"},bossInfo:{hasChat:true,activeTimeDesc:"今日活跃"}}}}})
+assert.equal(captured.recruiterActivity,"今日活跃")
 assert.equal(captured.description,"岗位说明")
 assert.deepEqual(Array.from(captured.tags),["Golang","Redis"])
 assert.equal(captured.logo,"//img.bosszhipin.com/acme.png")

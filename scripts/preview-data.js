@@ -9,6 +9,7 @@ const roles = [
   ["交互设计师", "元点创新", "广州", "18-28K", "Figma", "交互设计"],
   ["后端开发工程师", "望川科技", "成都", "22-35K", "Go", "MySQL"],
 ];
+const levels = ["在线","今日活跃","3日内活跃","7日内活跃","未知","已过期","超过7天未活跃"];
 const jobs = Array.from({ length: 47 }, (_, i) => {
   const [title, company, location, salary, ...tags] = roles[i % roles.length];
   const status = [
@@ -32,9 +33,13 @@ const jobs = Array.from({ length: 47 }, (_, i) => {
     company,
     location,
     salary,
+    activityLabel: levels[i % levels.length],
+    recruiterName: i % 2 ? "王女士" : "周先生",
+    recruiterRole: i % 2 ? "招聘经理" : "技术负责人",
     tags,
     status,
-    date: "2026-12-" + String(14 - Math.floor(i / 5)).padStart(2, "0"),
+    date: new Date(Date.now() - i * 360000).toISOString(),
+    observedAt: i % levels.length === 4 ? undefined : Math.floor(Date.now() / 1000) - i * 60,
     experience: ["3-5 年", "5-10 年", "1-3 年"][i % 3],
     ready: 1,
     description:
@@ -138,6 +143,8 @@ function page(p) {
   const { location, experience, detail } = p.filters;
   const hits = scoped.filter(
     (j) =>
+      (p.filters.activity === "默认" ? p.folder !== "all" || j.activityLabel !== "超过7天未活跃" :
+        !p.filters.activity || p.filters.activity === "全部" || p.filters.activity === j.activityLabel) &&
       (!location || j.location === location) &&
       (!experience || j.experience === experience) &&
       (!detail || (j.description ? "已补齐" : "待补采") === detail) &&
@@ -146,6 +153,7 @@ function page(p) {
         .toLowerCase()
         .includes(p.q.trim().toLowerCase()),
   );
+  if (p.activeFirst) hits.sort((a,b) => levels.indexOf(a.activityLabel)-levels.indexOf(b.activityLabel));
   const eligible = hits.filter((j) => ["new", "draft"].includes(j.status));
   const missing = hits.filter((j) => !j.description);
   if (p.kind) return (p.kind === "eligible" ? eligible : missing).map((j) => j.id);
@@ -165,8 +173,11 @@ function page(p) {
   };
 }
 const connector = { browser: "Google Chrome", connected: false, logs: [] };
-function recordActivity(level, task, detail, ago = 0) {
-  connector.logs.unshift({ time: Date.now() - ago, level, task, detail });
+let sessionStart = 0;
+let lastSync = 0;
+let logId = 0;
+function recordActivity(level, task, detail, ago = 0, titles) {
+  connector.logs.unshift({ id: ++logId, time: Date.now() - ago, level, task, detail, titles });
   connector.logs.length = Math.min(100, connector.logs.length);
 }
 recordActivity("success", "岗位同步", "新增 12 个岗位，更新 3 个岗位", 310000);
@@ -202,10 +213,12 @@ async function mock(op, p) {
         await new Promise((resolve) => setTimeout(resolve, 450));
         connector.connected = true;
         recordActivity("success", "自动配对", "已与桌面应用建立连接");
-      } else if (connector.connected) {
-        recordActivity("success", "连接检查", "扩展响应正常");
+      } else if (running && connector.connected && Date.now() - lastSync >= 15000) {
+        lastSync = Date.now();
+        recordActivity("success", "岗位同步", "同步 5 个岗位", 0,
+          ["前端开发工程师", "交互设计师", "数据分析师", "后端开发工程师", "产品经理"]);
       }
-      return connector;
+      return { ...connector, logs: [...connector.logs] };
     case "session_list":
       return [...sessions].map(([id, { title }]) => ({ id, title }));
     case "session_read":
@@ -260,7 +273,18 @@ async function mock(op, p) {
     case "inbox_version":
       return version;
     case "discovery":
-      return (running = p.enabled ?? running);
+      if (p.enabled === true && !running) {
+        running = true;
+        sessionStart = Date.now();
+        lastSync = sessionStart - 12000;
+        connector.connected = true;
+        connector.version = "0.3.0";
+        recordActivity("info", "推荐采集", "已启动推荐采集");
+      } else if (running && (p.enabled === false || Date.now() - sessionStart >= 600000)) {
+        running = false;
+        recordActivity("info", "推荐采集", "采集已停止");
+      }
+      return running;
     case "job_detail":
       return row;
     case "ignore_many": {
@@ -272,10 +296,13 @@ async function mock(op, p) {
       return selected.length;
     }
     case "prioritize_detail":
-      row.description = "已补采模拟岗位详情。";
+      row.description ||= "已补采模拟岗位详情。";
       version++;
       return true;
     case "detail_status":
+      row.activityLabel = "刚刚活跃";
+      row.observedAt = Math.floor(Date.now() / 1000);
+      version++;
       return "read";
     case "authorize":
       throw Error("浏览器预览不会授权或发送消息");

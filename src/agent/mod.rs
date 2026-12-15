@@ -91,7 +91,8 @@ const HITS:&str=", hits AS (
  SELECT lower(tag) FROM job_tags WHERE job_id=j.id UNION SELECT lower(value) FROM json_each(j.user_tags) UNION SELECT lower(value) FROM json_each(j.tech_tags)))
 )";
 const ROW:&str="json_object('id',id,'title',substr(title,1,100),'company',substr(company,1,60),'location',substr(location,1,60),'salary',substr(salary,1,40),
- 'status',phase,'maybe_expired',expired,'experience',substr(experience,1,48),'salary_min',salary_min,'months',months,'url',url)";
+ 'collectedMinute',strftime('%Y-%m-%d %H:%M',collected_at,'localtime'),
+ 'activityMinute',strftime('%Y-%m-%d %H:%M',observed_at,'unixepoch','localtime'),'activityLabel',activity_label,'recruiterName',display_name,'recruiterRole',role,'status',phase,'maybe_expired',expired,'experience',substr(experience,1,48),'salary_min',salary_min,'months',months,'url',url)";
 fn set_ids(db: &Connection, session: &str, key: &str) -> Result<String> {
     match key {
         "pool" | "results" => Ok(db.query_row(
@@ -190,8 +191,9 @@ fn search(db: &Connection, session: &str, name: &str, a: &V) -> ResultV {
     };
     let args = bindings.as_slice();
     let order = match field(a, "sort") {
-        "" | "relevance" if ranked => "score ASC,id DESC",
+        "" | "relevance" if ranked => "score ASC,activity_rank,observed_at/60 DESC,substr(collected_at,1,16) DESC,id DESC",
         "relevance" => return Err("按相关性排序需要提供 query".into()),
+        "activity" => "activity_rank,observed_at/60 DESC,substr(collected_at,1,16) DESC,id DESC",
         "salary_min desc" => "salary_min DESC,id DESC",
         "last_seen_at desc" => "last_seen_at DESC,id DESC",
         "" | "collected_at desc" => "collected_at DESC,id DESC",

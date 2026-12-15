@@ -36,7 +36,13 @@ test("only explicitly numbered small changes can bypass the dialog", () => {
 });
 
 test("models choose tools directly and cannot supply unmanaged rules or commit flags", () => {
-  assert.equal(Object.keys(definitions).length, 17);
+  assert.equal(Object.keys(definitions).length, 19);
+  const refresh = definitions.refresh_recruiter_activity.inputSchema;
+  assert.ok(refresh.safeParse({ id: 47 }).success);
+  assert.ok(!refresh.safeParse({ id: 0 }).success);
+  assert.ok(!refresh.safeParse({ id: 47, url: "https://example.org" }).success);
+  assert.ok(definitions.discover_jobs);
+  assert.ok(definitions.search_jobs.inputSchema.safeParse({ sort: "activity" }).success);
   assert.ok(!("identify_intent" in definitions));
   const classify = definitions.classify_jobs.inputSchema;
   assert.ok(classify.safeParse({ result_set_id: "rs_42" }).success);

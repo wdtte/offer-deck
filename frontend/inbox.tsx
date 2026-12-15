@@ -80,6 +80,7 @@ function App() {
   }, []);
 
   const [tab, go] = useState("chat");
+  const [discover, toggle] = useState(false);
   const [job, inspect] = useState<number | null>(null);
   const [outbox, showQueue] = useState(0);
   const { resolvedTheme, setTheme } = useTheme();
@@ -151,7 +152,14 @@ function App() {
           />
         </TabsContent>
         <TabsContent value="jobs" forceMount className="min-w-0 data-[state=inactive]:hidden">
-          <Jobs active={tab === "jobs"} outbox={outbox} inspect={inspect} />
+          <Jobs
+            active={tab === "jobs"}
+            outbox={outbox}
+            inspect={inspect}
+            discover={discover}
+            toggle={toggle}
+            onDiscoveryStart={() => go("connector")}
+          />
         </TabsContent>
         <TabsContent value="plans" className="min-w-0 overflow-y-auto">
           <Plans inspect={inspect} />
@@ -161,14 +169,13 @@ function App() {
         </TabsContent>
         <TabsContent
           value="connector"
-          forceMount
           className="min-w-0 overflow-y-auto data-[state=inactive]:hidden"
         >
-          <Connector active={tab === "connector"} />
+          <Connector discover={discover} toggle={toggle} />
         </TabsContent>
       </Tabs>
       {job !== null && (
-        <JobDrawer key={job} id={job} showApplication={tab !== "jobs"} close={() => inspect(null)} />
+        <JobDrawer key={job} id={job} showApplication={tab === "plans"} close={() => inspect(null)} />
       )}
       <Notifications chat={tab === "chat"} />
     </TooltipProvider>

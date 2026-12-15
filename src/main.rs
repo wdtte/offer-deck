@@ -2,6 +2,7 @@ mod agent;
 mod storage;
 mod plans;
 mod connector;
+mod recruiter;
 mod settings;
 mod lookup;
 mod inbox;
@@ -143,7 +144,7 @@ fn run(app: &App, op: &str, p: V) -> ResultV {
  "list"|"job_detail"=>{
  let mut q=db.prepare("SELECT json_object('id',id,'tags',(SELECT json_group_array(tag) FROM job_tags WHERE job_id=inbox.id),'unavailable',EXISTS(SELECT 1 FROM detail_requests WHERE job_id=inbox.id AND result='unavailable'),'title',title,'company',company,'salary',salary,'location',location,'experience',experience,'description',description,'url',url,'date',collected_at,'body',body,'browserSeen',first_seen,'resumeSeen',resume_seen,'appSent',case when status='sent' AND task IS NOT NULL then finished_at end,
  'status',status,'contacted',contacted,'analysis',analysis,'task',task,'attachment',filename,'authorized',status='queued' AND authorized_until>unixepoch(),
- 'confirmed',confirmed_body,'result',result_detail,'ready',recruiter_key IS NOT NULL) FROM inbox WHERE inbox.id=?1 OR ?1 IS NULL ORDER BY id DESC")?;
+ 'recruiterName',r.display_name,'recruiterRole',r.role,'activityLabel',coalesce(r.activity_label,'未知'),'observedAt',r.observed_at,'confirmed',confirmed_body,'result',result_detail,'ready',recruiter_key IS NOT NULL) FROM inbox LEFT JOIN recruiter_activity r ON r.job_id=inbox.id WHERE inbox.id=?1 OR ?1 IS NULL ORDER BY id DESC")?;
  let mut rows=vec![];
  for row in q.query_map([(op=="job_detail").then_some(id)],|r|r.get::<_,String>(0))?{rows.push(serde_json::from_str::<V>(&row?)?)}
  if op=="job_detail" {return rows.pop().ok_or_else(||"岗位不存在".into())}
@@ -173,6 +174,7 @@ fn run(app: &App, op: &str, p: V) -> ResultV {
  let job_id:i64=db.query_row("INSERT INTO jobs(job_key,url,title,company,salary,location,experience,description,recruiter_key) VALUES(?,?,?,?,?,?,?,?,nullif(?,'')) ON CONFLICT(platform,job_key) DO UPDATE SET last_seen_at=CURRENT_TIMESTAMP,title=excluded.title,company=coalesce(nullif(excluded.company,''),company),salary=coalesce(nullif(excluded.salary,''),salary),location=coalesce(nullif(excluded.location,''),location),experience=coalesce(nullif(excluded.experience,''),experience),description=coalesce(nullif(excluded.description,''),description),recruiter_key=coalesce(excluded.recruiter_key,recruiter_key) RETURNING id",params![key,format!("https://www.zhipin.com/job_detail/{key}.html"),f("title"),f("company"),f("salary"),f("location"),f("experience"),f("description"),f("boss")],|r|r.get(0))?;
  agent::salary(&db,Some(key))?;
  ids.insert(job_id);
+ recruiter::save(&tx,job_id,j)?;
  if let Some(tags) = j["tags"].as_array() {
    let mut add = tx.prepare_cached("INSERT OR IGNORE INTO job_tags(job_id,tag) VALUES(?,?)")?;
    for tag in tags.iter().take(64).filter_map(V::as_str).map(str::trim) {
@@ -195,7 +197,12 @@ fn run(app: &App, op: &str, p: V) -> ResultV {
  if contact { db.execute("UPDATE delivery_queue SET state='cancelled',authorized_until=0 WHERE job_id=(SELECT id FROM jobs WHERE platform='boss' AND job_key=?) AND state='queued'",[key])?; }
  }
  }
- if !ids.is_empty() {connector::log(&tx,"success","岗位同步",&format!("同步 {} 个岗位",ids.len()))?;}
+ if !ids.is_empty() {
+   let titles:String=tx.query_row(
+     "SELECT json_group_array(title) FROM jobs WHERE id IN (SELECT value FROM json_each(?))",
+     [json!(ids).to_string()], |r| r.get(0))?;
+   connector::log(&tx,"success","岗位同步",&titles)?;
+ }
  agent::fts::flush(&tx)?;
  tx.commit()?;
  if op=="lookup_jobs" { return Ok(json!(ids)); }

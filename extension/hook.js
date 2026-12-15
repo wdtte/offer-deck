@@ -28,6 +28,14 @@ function capture(v) {
           ? true
           : undefined,
         boss: x.encryptBossId || x.bossInfo?.encryptBossId,
+        recruiterName: x.bossName || x.bossInfo?.name || x.bossInfo?.bossName,
+        recruiterRole: x.bossTitle || x.bossInfo?.title || x.bossInfo?.bossTitle,
+        recruiterActivity: [x.bossOnline, x.bossInfo?.online, x.bossInfo?.bossOnline]
+          .some(value => value === true || value === 1 || value === "1")
+          ? "在线" : [x.bossActiveTimeDesc, x.bossInfo?.activeTimeDesc,
+            x.bossInfo?.activeTime, x.bossActiveTime, x.activeTimeDesc,
+            x.bossInfo?.bossActiveTimeDesc, j.bossActiveTimeDesc, x.bossInfo?.activeDesc]
+            .find(value => typeof value === "string" && /活跃|在线|前$/.test(value.trim())),
       };
     })
     .filter((j) => (j.key && (j.title || typeof j.contacted === "boolean")) || (j.company && j.logo));

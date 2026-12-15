@@ -133,13 +133,22 @@ pub fn snapshot(app: &App, db: &Connection, action: &str) -> ResultV {
         "refresh" => {}
         _ => return Err("未知连接操作".into()),
     }
-    let logs = inbox::records(
+    let mut logs = inbox::records(
         db.prepare(
-            "SELECT json_object('time',time,'level',level,'task',task,'detail',detail)
+            "SELECT json_object('id',id,'time',time,'level',level,'task',task,'detail',detail)
         FROM extension_log ORDER BY id DESC LIMIT 100",
         )?,
         [],
     )?;
+    for entry in logs.as_array_mut().ok_or("工作日志格式错误")? {
+        if entry["task"] == "岗位同步" {
+            // Older entries contain only a plain-text summary.
+            if let Ok(titles) = serde_json::from_str::<Vec<String>>(entry["detail"].as_str().unwrap_or("")) {
+                entry["detail"] = json!(format!("同步 {} 个岗位", titles.len()));
+                entry["titles"] = json!(titles);
+            }
+        }
+    }
     let browser = browser();
     let link = LINK.lock().unwrap();
     Ok(
@@ -223,7 +232,10 @@ fn loopback_handshake() {
     assert!(!LINK.lock().unwrap().connected());
     assert_eq!(test("ping", &app.key, json!({})), true);
     assert_eq!(
-        test("jobs", &app.key, json!([{"key":"x","title":"模拟岗位"}])),
+        test("jobs", &app.key, json!([
+            {"key":"x","title":"旧标题"},
+            {"key":"x","title":"模拟岗位","description":"模拟描述"}
+        ])),
         true
     );
     assert_eq!(test("authorize", &app.key, json!({"id":1})), "forbidden");
@@ -232,7 +244,14 @@ fn loopback_handshake() {
     assert_eq!(snapshot["connected"], true);
     assert_eq!(snapshot["version"], "0.3.0");
     assert_eq!(snapshot["logs"][0]["task"], "岗位同步");
-    for secret in [token, &app.key, "模拟岗位"] {
+    assert_eq!(snapshot["logs"][0]["titles"], json!(["模拟岗位"]));
+    assert_eq!(snapshot["logs"][0]["detail"], "同步 1 个岗位");
+    for secret in [token, &app.key, "模拟描述", "旧标题"] {
         assert!(!snapshot.to_string().contains(secret));
     }
+    let db = Connection::open(&app.path).unwrap();
+    log(&db, "success", "岗位同步", "同步 3 个岗位").unwrap();
+    let legacy = run(&app, "connector", json!({"action":"refresh"})).unwrap();
+    assert_eq!(legacy["logs"][0]["detail"], "同步 3 个岗位");
+    assert!(legacy["logs"][0].get("titles").is_none());
 }
