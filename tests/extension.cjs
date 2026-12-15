@@ -905,6 +905,11 @@ require("node:test")("contact list deduplicates pages and stops on stale or unre
   assert.deepEqual(result.submitted.map(({key,contacted})=>({key,contacted})),["a","b","c"].map(key=>({key,contacted:true})));
   assert.equal(result.closed,undefined);
   assert.deepEqual(result.usage,[]);
+  const interrupted=await scan(["沟通过(951)","收藏"],{a:"今天主动沟通",b:"昨天沟通过"});
+  assert.equal(interrupted.failures[0].page,2);
+  assert.deepEqual(interrupted.usage,[1]);
+  assert.deepEqual((await scan(["沟通过(951)","收藏"],{b:"昨天沟通过"})).usage,[]);
+  assert.deepEqual((await scan(["沟通过(951)","收藏"],{a:"昨天沟通过",b:"昨天沟通过"})).usage,[0]);
   const dated={a:"今天 10:13 沟通过",b:"今天主动沟通",c:"对方今天发起沟通",d:"昨天沟通过"};
   assert.deepEqual((await scan(["沟通过(4)","沟通过(4)"],dated,"",true)).usage,[2]);
   assert.deepEqual((await scan(["沟通过(4)","沟通过(4)"],{...dated,c:"今天收到回复"})).usage,[]);
@@ -1373,6 +1378,54 @@ require("node:test")("history scroll is scoped to a verified record and stops at
   pane.scrollTop=40;
   older(panel,{...chat,first:"boss"},0);
   assert.equal(pane.scrollTop,40);
+});
+
+require("node:test")("contact scan retries page 15 in place and preserves the original usage snapshot",async()=>{
+  async function scan(mode) {
+    const tab={id:1,windowId:2,status:"complete"};
+    const rows=[],usage=[],events=[];
+    let page=0,reloads=0;
+    const chrome={windows:{get:async()=>({})},storage:{session:{set:async()=>{}}},
+      tabs:{get:async()=>tab,reload:async()=>{reloads++}},
+      scripting:{executeScript:async()=>{
+        if(page===15 && (!reloads || mode==="stuck"))
+          return [{result:mode==="login"?{blocked:true}:{issue:"page"}}];
+        const key="job"+page;
+        return [{result:{total:16,history:true,end:page===16,jobs:[{key}],dates:{[key]:page<15?"today":"older"}}}];
+      }}};
+    const run=vm.runInNewContext(source.slice(source.indexOf("function contactListPage"),source.indexOf("chrome.runtime.onMessage.addListener"))+";checkContacts",{
+      chrome,deniedTabs:new Set(),sleep:async()=>{},reportEvent:()=>{},
+      workspaceTab:async url=>{page=Number(new URL(url).searchParams.get("page"));return Object.assign(tab,{url})},
+      store:{get:async()=>({token:"mock"}),set:async()=>{}},
+      api:async(op,p)=>{
+        if(op==="ping")return true;
+        if(op==="jobs")rows.push(...p.map(j=>j.key));
+        if(op==="extension_event")events.push(p);
+        if(op==="greeting_usage"){
+          usage.push({...p});
+          if(usage.length===1)throw Error("offline");
+          return true;
+        }
+      }
+    });
+    const ok=await run();
+    return {ok,rows,usage,reloads,events};
+  }
+  const recovered=await scan("slow");
+  assert.equal(recovered.ok,true);
+  assert.equal(recovered.reloads,1);
+  assert.deepEqual(recovered.rows,Array.from({length:16},(_,i)=>"job"+(i+1)));
+  assert.equal(recovered.usage.length,2);
+  assert.equal(recovered.usage[0].used,14);
+  assert.deepEqual(recovered.usage[0],recovered.usage[1]);
+  const stuck=await scan("stuck");
+  assert.equal(stuck.reloads,1);
+  assert.equal(stuck.events[0].page,15);
+  assert.equal(stuck.events[0].seen,14);
+  assert.equal(stuck.usage.length,0);
+  const login=await scan("login");
+  assert.equal(login.reloads,0);
+  assert.equal(login.events[0].code,"login");
 });
 
 require("node:test")("startup reads every visible contacts page, excluding sidebar jobs and lifetime usage",async()=>{

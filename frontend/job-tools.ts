@@ -4,9 +4,15 @@ export function asksActualToday(text: string) {
   return /^(?:请问|查一下|帮我查一下|帮我看看)?(?:我)?(?:今天|今日)(?:我)?(?:实际|一共|总共|已经|主动|已)*(?:投递|投|沟通|打招呼|打了招呼|联系)(?:成功|过|了)*(?:多少|几)(?:个|次|家|份)?(?:岗位|职位|公司|招呼|简历|招聘者|人)?(?:了|呢|呀|啊)?$/.test(input);
 }
 
-export function actualTodayReply(data: {greetingUsed?: number | null; greetingAt?: string | null}) {
-  if (data.greetingUsed == null)
-    return "今天实际主动沟通的岗位数还没核实。请等沟通记录同步完成，或在扩展中点击「核对沟通状态并补齐岗位」后再查。";
+export function actualTodayReply(data: {
+  greetingUsed?: number | null; greetingAt?: string | null;
+  completed?: number; failedJobs?: number;
+}) {
+  if (data.greetingUsed == null) {
+    const local = data.completed == null ? "" : "今天 Applyst 投递计划已完成 **" + data.completed + " 个岗位**。";
+    const failed = data.failedJobs ? "今天有投递失败记录的岗位共 " + data.failedJobs + " 个。" : "";
+    return local + failed + "BOSS 直聘今天的主动沟通总数（含计划外沟通）尚未核实。可在 Connector 查看沟通核对进度和中断原因。";
+  }
   const when = data.greetingAt ? "截至北京时间 " + data.greetingAt + "，" : "";
   return when + "今天你在 BOSS 直聘主动沟通了 **" + data.greetingUsed + " 个岗位**，包含计划外的主动沟通。";
 }

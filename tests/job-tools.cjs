@@ -307,10 +307,13 @@ test("detail collection handles stop, missing receipts, specific errors and lega
 
 test("today's actual outreach uses verified contact usage, never plan completions", () => {
   const {asksActualToday,actualTodayReply}=require("../frontend/job-tools.ts");
-  for (const input of ["我今天投递了多少个岗位？","今天我实际沟通了多少？","今天打招呼几次"]) assert.ok(asksActualToday(input));
+  for (const input of ["今天一共投递了多少岗位？","我今天投递了多少个岗位？","今天我实际沟通了多少？","今天打招呼几次"]) assert.ok(asksActualToday(input));
   for (const input of ["今天投递计划完成了多少","昨天沟通了多少","今天投了几个岗位，帮我安排明天的计划"]) assert.ok(!asksActualToday(input));
-  const plan={completed:52,used:60,greetingUsed:null};
-  assert.doesNotMatch(actualTodayReply(plan),/52|60/);
-  assert.match(actualTodayReply(plan),/还没核实/);
+  const plan={completed:52,failedJobs:4,used:60,greetingUsed:null};
+  assert.match(actualTodayReply(plan),/Applyst.*52 个岗位.*失败.*4 个.*BOSS.*尚未核实/);
+  assert.doesNotMatch(actualTodayReply(plan),/60/);
+  assert.match(actualTodayReply({completed:0}),/0 个岗位.*尚未核实/);
+  assert.doesNotMatch(actualTodayReply({}),/0 个岗位/);
+  assert.doesNotMatch(actualTodayReply({...plan,greetingUsed:0}),/52|尚未核实/);
   for(const n of [0,89]) assert.match(actualTodayReply({...plan,greetingUsed:n,greetingAt:"20:07"}),new RegExp("20:07.*\\b"+n+" 个岗位"));
 });

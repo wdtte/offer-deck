@@ -240,7 +240,7 @@ export const definitions = {
     output: "原操作和影响数量",
   },
   delivery_progress: {
-    description:"查询北京时间今天实际投递或主动沟通的岗位数只用 greetingUsed（含计划外），同时注明 greetingAt。为空时回答尚未核实。completed、used、claimedJobs 不代表实际沟通数。仅在明确询问投递计划时报告计划执行进度。无授权能力。",
+    description:"按北京时间统计。查询今天投递、打招呼或主动沟通数时，用 greetingUsed 和 greetingAt 报告含计划外沟通的平台总数和核对时间，0 也是有效值。缺失时报告 Applyst 今日投递计划完成岗位数 completed 和有失败记录的岗位数 failedJobs，注明平台总数尚未核实。禁止用计划数据、领取数、采集数或私信数代替平台总数。无授权能力。",
     inputSchema:z.strictObject({}),
     output:"当日进度及异常明细",
   },

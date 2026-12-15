@@ -127,9 +127,12 @@ function contactListPage(expected,page,day) {
   if(!label) return null;
   const history=visible(".chat-history-wrap .user-jobs-tab-nav .job-tab-count")
     .map(n=>n.innerText.replace(/\s/g,"").match(/^累计沟通职位数量[：:]?([\d,]+)$/)?.[1]).find(Boolean);
-  const current=visible(".chat-history-wrap .options-pages .selected,.pagination .active,.page .cur,.page .active,[aria-current=page]")
-    .find(n=>/^\d+$/.test(n.innerText.trim()));
-  if(current && Number(current.innerText)!==page) return {issue:"page"};
+  const markers=visible(history
+    ? ".chat-history-wrap .options-pages .selected,.chat-history-wrap .options-pages :is(.active,.cur,.current,[aria-current=page])"
+    : ".pagination .active,.page .cur,.page .active,[aria-current=page]")
+    .filter(n=>/^\d+$/.test(n.innerText.trim()));
+  if(markers.some(n=>Number(n.innerText)!==page)) return {issue:"page"};
+  const current=markers[0];
   const pager=history && visible(".chat-history-wrap .options-pages a");
   if(history && (!current && (pager.length || page>1))) return {issue:"page"};
   const count=history || label.match(/[\d,]+/)?.[0] ||
@@ -215,10 +218,20 @@ async function checkContacts(automatic=false, startup=false) {
   const at=Date.now(),day=new Date(at+28800000).toISOString().slice(0,10);
   let page=0,stage="connect",samples=0;
   const todayKeys=new Set();
+  let usageAttempted=false;
   const publish=async used=>{
-    if(reported || !Number.isInteger(used) || used<0 || used>150) return;
+    if(usageAttempted || !Number.isInteger(used) || used<0 || used>150) return;
     // An older desktop can still accept the ordinary job pages.
-    reported=await api("greeting_usage",{day,at,used}).catch(()=>false)===true;
+    usageAttempted=true;
+    for(const delay of [0,500,1500]) {
+      if(delay) await sleep(delay);
+      try {
+        reported=await api("greeting_usage",{day,at,used})===true;
+        return;
+      } catch {
+        // Only retry transport failures. A rejected snapshot must not replace a newer one.
+      }
+    }
   };
   const report=(label,running=false)=>store.set({contactProgress:{label,until:running?Date.now()+30000:0}});
   const owned=async()=>{
@@ -240,7 +253,15 @@ async function checkContacts(automatic=false, startup=false) {
       url=next;
       let data,previous;
       stage="load";
-      for(let i=0;i<24;i++) {
+      for(let i=0;i<48;i++) {
+        if(i===24) {
+          if(stage!=="page" && stage!=="pager") break;
+          if(deniedTabs.has(tab.id)) throw Error("访问受限，请检查专窗");
+          if(!await owned()) throw Error("核对标签页已变化");
+          await report("第 "+page+" 页页码未确认，正在重新加载该页…",true);
+          await chrome.tabs.reload(tab.id);
+          previous=undefined;
+        }
         await sleep(500);
         const current=await chrome.tabs.get(tab.id);
         if(deniedTabs.has(tab.id)) throw Error("访问受限，请检查专窗");
@@ -255,7 +276,9 @@ async function checkContacts(automatic=false, startup=false) {
         if(result && !result.issue && JSON.stringify(result)===previous) {data=result;break}
         previous=JSON.stringify(result);
       }
-      if(!data) throw Error("无法确认已沟通列表或总数");
+      if(!data) throw Error(stage==="page" || stage==="pager"
+        ? "重新加载后仍无法确认第 "+page+" 页的页码"
+        : "无法确认已沟通列表或总数");
       total??=data.total;
       const fresh=data.jobs.filter(job=>!seen.has(job.key));
       stage=total!==data.total ? "total" : "duplicate";
@@ -281,12 +304,13 @@ async function checkContacts(automatic=false, startup=false) {
       // The cumulative count can include jobs that are no longer accessible.
       const done=data.history ? data.end : seen.size===total;
       if(page===1 && data.usage!=null) await publish(data.usage);
-      else if(dated && (done || (automatic && older)) && (!data.end || done)) await publish(todayKeys.size);
+      // Save today's count at the date boundary even when historical paging continues.
+      else if(dated && (done || (older && !data.end))) await publish(todayKeys.size);
       if(automatic) {
         if(reported || !dated || done || older || data.end || page>=10) {reportEvent("contacts");return;}
         continue;
       }
-      await report((done?"核对完成":"第 "+page+" 页")+" · 平台累计 "+total+" 个，已识别 "+seen.size+" 个岗位",!done);
+      await report((done?"核对完成":"第 "+page+" 页")+" · 平台累计 "+total+" 个，已识别 "+seen.size+" 个岗位"+(usageAttempted && !reported?" · 今日统计未获确认":""),!done);
       if(done) {
         if(startup) {
           await api("extension_event",{action:"contactSummary",total,seen:seen.size,imported:seen.size-missing,verified:reported});
