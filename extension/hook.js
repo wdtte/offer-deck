@@ -1,13 +1,30 @@
+function contactStatus(...sources) {
+  let negative = false;
+  for (const source of sources) {
+    if (!source) continue;
+    if ([1, "1"].includes(source.friendStatus) ||
+        [source.isFriend, source.isChat, source.hasChat, source.isContacted]
+          .some(value => value === true || value === 1 || value === "1")) return true;
+    // A missing friendship alone says nothing about a prior conversation.
+    if (source.hasChat === false || source.isContacted === false) negative = true;
+  }
+  return negative ? false : undefined;
+}
+
 function capture(v) {
   const data = v?.zpData?.jobDetail || v?.zpData;
   if (!data) return;
   const jobs = (
-    Array.isArray(data.jobList) ? data.jobList : data.jobInfo || data.jobName ? [data] : []
+    Array.isArray(data.jobList) ? data.jobList : data.jobInfo || data.jobName || data.encryptJobId ? [data] : []
   )
     .map((x) => {
       const j = x.jobInfo || x;
+      const relations = [x, j, x.bossInfo, x.relationInfo, j.relationInfo,
+        x === data ? v.zpData.relationInfo : undefined];
+      const exchanged = relations.some(r => r?.hasExchange === true ||
+        r?.exchangeStatusDesc === "有交换" || r?.relationDesc === "有交换");
       return {
-        key: j.encryptJobId || j.encryptId,
+        key: j.encryptJobId || j.encryptId || x.encryptJobId,
         tags: [j.skills,j.jobSkills,j.jobLabels,j.jobKeywords,j.jobKeywordList,x.skills]
           .filter(Array.isArray).flat().map(t=>typeof t === "string" ? t : t?.name || t?.label)
           .filter(t=>typeof t === "string" && t.trim()).map(t=>t.trim()),
@@ -20,13 +37,8 @@ function capture(v) {
         experience: [j.jobExperience, j.experienceName, j.experience, j.jobExperienceName, j.experienceDesc]
           .find(s => typeof s === "string" && /年|应届|在校|不限|经验/.test(s) && !s.includes("学历")),
         description: j.postDescription || j.jobDescription || j.jobDesc,
-        contacted: [x, j, x.bossInfo, x.relationInfo].some(
-          (v) =>
-            [1,"1"].includes(v?.friendStatus) || v?.isFriend === true ||
-            v?.isChat === true || v?.hasChat === true || v?.isContacted === true,
-        )
-          ? true
-          : undefined,
+        exchanged: exchanged || undefined,
+        contacted: exchanged || contactStatus(...relations),
         boss: x.encryptBossId || x.bossInfo?.encryptBossId,
         recruiterName: x.bossName || x.bossInfo?.name || x.bossInfo?.bossName,
         recruiterRole: x.bossTitle || x.bossInfo?.title || x.bossInfo?.bossTitle,

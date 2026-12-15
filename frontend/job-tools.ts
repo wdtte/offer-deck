@@ -1,3 +1,51 @@
+export function planningRequest(text: string) {
+  text = text.replace(/(?:不要|不用|先不|无需|不必)\s*(?:附上?|发送?|带上?|上传|写|生成|使用)?\s*(?:图片简历|简历(?:截图|照片|图片)?|附件|专属招呼|打招呼用语|文案)/g, "");
+  return /投递计划|投递排期|安排投递|制定排期|投递.{1,16}的?计划|(?:制定|生成|安排|做).{0,12}岗位.{0,5}投递/.test(text) &&
+    !/预览|模拟|先看|仅看|只看|不要|不用|先不|取消|撤销|查看|查询|为什么|如何|怎么|是否|解释|不提交|不保存/.test(text);
+}
+
+function readCount(raw: string) {
+  if (/^\d+$/.test(raw)) return Number(raw);
+  let sum = 0, digit = 0;
+  for (const char of raw.replaceAll("两", "二").replaceAll("〇", "零")) {
+    const unit = ({ 十: 10, 百: 100, 千: 1000, 万: 10000 } as Record<string, number>)[char];
+    if (unit) {
+      sum += (digit || 1) * unit;
+      digit = 0;
+    } else digit = digit * 10 + "零一二三四五六七八九".indexOf(char);
+  }
+  return sum + digit;
+}
+
+export function planRequest(text: string) {
+  const input = text.normalize("NFKC").replace(/\s+/g, "")
+    .replace(/(\d),(?=\d{3}\b)/g, "$1")
+    .replace(/(^|[^零〇一二两三四五六七八九十百千万\d])(?:一|1)(?:个|份)(?!岗位|职位|公司|简历)(?=.{0,15}投递计划)/g, "$1");
+  const amount = input.match(/(?:总共|共计|合计|一共|总数|数量)[:为是]?(\d+|[零〇一二两三四五六七八九十百千万]+)/)
+    ?? input.match(/(\d+|[零〇一二两三四五六七八九十百千万]+)(?=(?:个|份|家)?(?:岗位|职位|工作机会|公司|简历))/)
+    ?? input.match(/(\d+|[零〇一二两三四五六七八九十百千万]+)(?=(?:个|份|家|条|次)(?!星期|月|周|工作日))/)
+    ?? input.match(/(?:投递计划|投递|每天投?|每日投?|数量|共计|总共|投)[,:为是]?(\d+|[零〇一二两三四五六七八九十百千万]+)(?=$|[,。!个份家条次])/);
+  const count = amount ? readCount(amount[1]) : 30;
+  const daily = input.match(/(?:每天|每日|一天)(?:安排|投递|投|做)?(\d+|[零〇一二两三四五六七八九十百千万]+)/);
+  const perDay = daily ? readCount(daily[1]) : undefined;
+  const scheduled = /明天|明日|后天|下周|本周|周[一二三四五六日天]|星期|下月|\d+月|\d+[./]\d+|\d{4}-\d+-\d+|\d+号/.test(input);
+  const paced = /分.{0,4}天|每天|每日|每周|按周|分批/.test(input);
+  return { count, scheduled, paced, perDay };
+}
+
+export function planRefusal(count: number, occupied = 0, exhausted = false) {
+  if (count < 1) return "请指定至少 1 个岗位。";
+  if (count > 150) return "每天最多只能投递 150 个岗位。本次请求超过上限，未生成投递计划，请减少数量。";
+  if (exhausted) return "平台提示今天的沟通额度已耗尽。每天最多只能投递 150 个岗位，未生成投递计划。";
+  if (count + occupied > 150)
+    return "每天最多只能投递 150 个岗位。今天本地还可安排 " + Math.max(0, 150 - occupied) + " 个，本次未生成投递计划。";
+  return "";
+}
+
+export function planningStep(name: string, args: any) {
+  return name === "create_apply_plan" || (name === "mark_jobs" && args.status === "candidate");
+}
+
 export function clip(value: string, limit = 1500) {
   const chars = Array.from(value.slice(0, limit * 2 + 1));
   return chars.length > limit ? chars.slice(0, limit).join("") + "…（已截断）" : value;
@@ -48,4 +96,18 @@ export function toolError(message: string) {
   )
     return "工具执行失败，请在本地查看错误详情，核实执行状态后再操作";
   return clip(first);
+}
+export function failedToolNames(calls: readonly { name: string; error?: string; status?: string }[]) {
+  const disabled = new Set<string>();
+  const failures = new Map<string, number>();
+  for (const call of calls) {
+    if (call.error || call.status === "error") {
+      const count = (failures.get(call.name) ?? 0) + 1;
+      failures.set(call.name, count);
+      if (count >= 2) disabled.add(call.name);
+    } else if (call.status === "ok" || !call.status) {
+      failures.delete(call.name);
+    }
+  }
+  return disabled;
 }

@@ -7,15 +7,24 @@ const {setTimeout: wait} = require("node:timers/promises");
 process.chdir(join(__dirname, ".."));
 const dir = join(require("node:os").homedir(), "Library/Application Support/local.jobdesk.app");
 
-function checkIdle() {
-  const current = fs.existsSync(join(dir, "applyst.db"));
-  const file = join(dir, current ? "applyst.db" : "data.db");
+function checkIdle(root = dir) {
+  const current = fs.existsSync(join(root, "applyst.db"));
+  const file = join(root, current ? "applyst.db" : "data.db");
   if (!fs.existsSync(file)) return;
   const db = new (require("node:sqlite").DatabaseSync)(file, {readOnly:true});
   try {
-    const active = db.prepare(current ? `SELECT 1 FROM delivery_queue WHERE state='sending' OR (state='queued' AND authorized_until>unixepoch()) LIMIT 1` : `SELECT 1 FROM deliveries d LEFT JOIN dispatch s ON s.task=d.id
-      WHERE d.state='sending' OR (d.state='queued' AND s.authorized_until>unixepoch()) LIMIT 1`).get();
-    if (active) throw Error("投递已授权或正在执行，已停止重载");
+    const batches = current && db.prepare(`SELECT count(*) AS n FROM sqlite_master
+      WHERE type='table' AND name IN ('batch_tasks','delivery_days')`).get().n === 2;
+    const unpaused = batches ? `AND NOT EXISTS (
+      SELECT 1 FROM batch_tasks b JOIN delivery_days d ON d.day=b.day
+      WHERE b.task=q.id AND d.paused=1)` : "";
+    const active = db.prepare(current ? `SELECT q.state FROM delivery_queue q
+      WHERE q.state='sending' OR (q.state='queued' AND q.authorized_until>unixepoch() ${unpaused})
+      ORDER BY q.state='sending' DESC LIMIT 1` : `SELECT d.state FROM deliveries d LEFT JOIN dispatch s ON s.task=d.id
+      WHERE d.state='sending' OR (d.state='queued' AND s.authorized_until>unixepoch())
+      ORDER BY d.state='sending' DESC LIMIT 1`).get();
+    if (active?.state === "sending") throw Error("投递正在执行，请等待回执后再重载");
+    if (active) throw Error(batches ? "仍有未暂停的授权投递，请暂停执行或撤销授权后再重载" : "仍有授权投递，请撤销授权后再重载");
   } finally { db.close(); }
 }
 
@@ -44,10 +53,32 @@ async function app() {
   throw Error("应用启动超时，请检查 17639 端口");
 }
 
-function extension(connector = false) {
+async function requestReloadCheck() {
+  try {
+    const res = await fetch("http://127.0.0.1:17639/reload_check", {
+      method:"POST", headers:{"X-Token":fs.readFileSync(join(dir,"token"),"utf8").trim()},
+      redirect:"error", signal:AbortSignal.timeout(1500)
+    });
+    return res.ok && await res.json() === true;
+  } catch {
+    return false;
+  }
+}
+
+function reloadTargets(mode, root = dir) {
+  const targets = [];
+  if (mode !== "connector") targets.push("extension");
+  if (mode === "connector" || (mode === "auto" && hasConnector(root))) {
+    targets.push(join(root, "Applyst-extension"));
+  }
+  return targets;
+}
+
+function extension(mode) {
   checkIdle();
-  const root = connector ? join(dir, "Applyst-extension") : "extension";
-  if (connector) {
+  const targets = reloadTargets(mode);
+  const root = join(dir, "Applyst-extension");
+  if (targets.includes(root)) {
     if (!fs.existsSync(join(root, "manifest.json"))) {
       throw Error("请先在 Connector 安装扩展，或用 make reload-extension 重载仓库目录");
     }
@@ -58,12 +89,16 @@ function extension(connector = false) {
     fs.mkdirSync(join(root, "icons"), {recursive:true});
     for (const name of files) fs.copyFileSync(join("extension", name), join(root, name));
   }
-  const file = join(root, "dev-reload.json");
-  const id = randomUUID();
+  const markers = targets.map(target => ({
+    file:join(target, "dev-reload.json"), id:randomUUID(),
+    label:target === root ? "Connector" : "仓库 extension"
+  }));
   const server = http.createServer((req,res) => {
-    if (req.method !== "POST" || req.url !== "/" + id) return res.writeHead(404).end();
+    const source = markers.find(marker => req.url === "/" + marker.id);
+    if (req.method !== "POST" || !source) return res.writeHead(404).end();
     res.writeHead(204, {Connection:"close"}).end();
-    console.log("Chrome 扩展已重载");
+    if (!server.listening) return;
+    console.log("Chrome 扩展已重载（" + source.label + "）");
     clearTimeout(timer);
     server.close();
   });
@@ -73,13 +108,30 @@ function extension(connector = false) {
     server.close();
   }, 80000);
   server.listen(0,"127.0.0.1",()=>{
-    fs.writeFileSync(file, JSON.stringify({id,port:server.address().port,expires:Date.now()+80000}));
-    console.log("等待 Chrome 扩展重载，通常在下一次定时检查时完成");
     process.on("exit",()=>{
-      if (fs.existsSync(file) && fs.readFileSync(file,"utf8").includes(id)) fs.unlinkSync(file);
+      for (const {file,id} of markers) {
+        if (fs.existsSync(file) && fs.readFileSync(file,"utf8").includes(id)) fs.unlinkSync(file);
+      }
     });
+    for (const {file,id} of markers) {
+      fs.writeFileSync(file, JSON.stringify({id,port:server.address().port,expires:Date.now()+80000}));
+    }
+    console.log("已写入重载标记（" + markers.map(m=>m.label).join("、") + "），正在通知桌面端唤醒扩展");
+    requestReloadCheck().then(ok => {
+      if (server.listening) console.log(ok
+        ? "桌面端已接受检查请求，等待 Chrome 扩展回执（最多 80 秒）"
+        : "桌面端未响应主动检查，等待扩展定时检查（最多 80 秒）");
+    });
+    const hint = setTimeout(() => {
+      console.log("仍未收到回执。首次升级可在 chrome://extensions 重新加载 Applyst，确认加载目录与本次更新目标一致。");
+    }, 8000);
+    server.once("close", () => clearTimeout(hint));
   });
 }
-if (process.argv[2] === "app") app().catch(e=>{ console.error(e.message); process.exitCode=1; });
-else if (process.argv[2] === "extension") extension();
-else if (process.argv[2] === "connector") extension(true);
+function hasConnector(root = dir) {
+  return fs.existsSync(join(root, "Applyst-extension", "manifest.json"));
+}
+
+if (require.main !== module) module.exports = {checkIdle, reloadTargets};
+else if (process.argv[2] === "app") app().catch(e=>{ console.error(e.message); process.exitCode=1; });
+else if (["auto","extension","connector"].includes(process.argv[2])) extension(process.argv[2]);

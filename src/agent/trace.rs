@@ -50,6 +50,93 @@ pub(crate) fn finish(db: &Connection, p: &V) -> ResultV {
     Ok(V::Null)
 }
 
+fn recovery(db: &Connection, session: &str, turn: usize) -> ResultV {
+    let latest = db.query_row(
+        "SELECT r.run_id, CASE
+         WHEN r.status!='error' THEN r.status
+         WHEN r.error LIKE '%本轮达到执行上限%' THEN 'limit'
+         WHEN EXISTS(SELECT 1 FROM agent_trace m WHERE m.session=r.session AND m.run_id=r.run_id
+           AND m.kind='model' AND m.status='error'
+           AND (m.error LIKE '%timed out%' OR m.error LIKE '%timeout%')) THEN 'timeout'
+         WHEN EXISTS(SELECT 1 FROM agent_trace m WHERE m.session=r.session AND m.run_id=r.run_id
+           AND m.kind='model' AND m.status='error' AND m.error LIKE '%status code 400%') THEN 'rejected'
+         ELSE 'error' END
+         FROM agent_trace r WHERE r.session=? AND r.turn=? AND r.kind='run' ORDER BY r.id DESC LIMIT 1",
+        params![session, turn],
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+    ).optional()?;
+    let Some((run, reason)) = latest else {
+        return Ok(V::Null);
+    };
+    if !matches!(reason.as_str(), "error" | "timeout" | "rejected" | "limit" | "cancelled" | "interrupted") {
+        return Ok(V::Null);
+    }
+    let mut state = json!({"turn":turn, "runId":run, "reason":reason});
+    // A commit may have succeeded even if the webview never received its receipt.
+    // Only a matching database operation establishes that a confirmation was applied.
+    let mut q = db.prepare(
+        "SELECT o.action, o.request, coalesce(t.input->'$.target.job_ids',
+          (SELECT json_group_array(json_extract(value,'$.id')) FROM json_each(o.after_json)))
+         FROM agent_trace c JOIN operation_log o
+           ON o.session=c.session AND o.request=json_extract(c.input,'$.request') AND o.action=c.name
+         JOIN agent_trace t ON t.session=c.session AND t.run_id=c.run_id AND t.turn=c.turn
+           AND t.call_id=c.call_id AND t.kind='tool' AND t.name=c.name
+         WHERE c.session=? AND c.turn=? AND c.kind='confirmation' AND c.status='ok' AND o.undone=0
+           AND (o.action='create_apply_plan' OR (o.action='mark_jobs' AND t.input->>'$.status'='candidate'))
+         ORDER BY o.id",
+    )?;
+    let mut rows = q.query(params![session, turn])?;
+    while let Some(row) = rows.next()? {
+        if row.get::<_, String>(0)? == "create_apply_plan" {
+            state["planId"] = json!(row.get::<_, String>(1)?);
+        } else {
+            state["candidateIds"] = serde_json::from_str(&row.get::<_, String>(2)?)?;
+        }
+    }
+    Ok(state)
+}
+
+pub(crate) fn diagnostic(message: &str, key: &str) -> String {
+    let clean = if key.is_empty() {
+        message.to_owned()
+    } else {
+        message.replace(key, "[已隐藏]")
+    };
+    clean.lines().take(8).map(|line| {
+        let lower = line.to_ascii_lowercase();
+        if ["authorization", "bearer ", "api_key", "api-key", "sk-", "://", "cookie:", "/users/", "access_token"]
+            .iter().any(|marker| lower.contains(marker)) {
+            "[已隐藏可能包含敏感信息的内容]".to_owned()
+        } else {
+            line.chars().take(800).collect::<String>()
+        }
+    }).collect::<Vec<_>>().join("\n")
+}
+
+fn model_failure(item: &mut V) {
+    let message = item["error"].as_str().unwrap_or_default();
+    // Older ureq errors prefix the status with the full request URL.
+    let (status, detail) = match message.split_once("status code ") {
+        Some((_, value)) => {
+            let (code, rest) = value.split_once('\n').unwrap_or((value, ""));
+            (code.trim().parse::<u16>().ok(), rest)
+        }
+        None => (None, message),
+    };
+    let detail = if detail.trim().is_empty() {
+        match status {
+            Some(400) => "请求参数或消息格式可能不兼容，未记录服务端错误详情。",
+            Some(401 | 403) => "请检查 API 密钥和模型访问权限。",
+            Some(429) => "请检查模型服务的调用频率和可用额度。",
+            _ => "未记录服务端错误详情。",
+        }.to_owned()
+    } else {
+        diagnostic(detail, "")
+    };
+    item["httpStatus"] = json!(status);
+    item["error"] = json!(detail);
+}
+
 pub(crate) fn read(db: &Connection, session: &str) -> ResultV {
     let raw: String = db.query_row(
         "SELECT history FROM assistant_sessions WHERE id=?",
@@ -57,14 +144,19 @@ pub(crate) fn read(db: &Connection, session: &str) -> ResultV {
         |r| r.get(0),
     )?;
     let mut history: V = serde_json::from_str(&raw)?;
-    let mut q=db.prepare("SELECT turn,json_object('name',name,'input',json(input),'output',json(output),'error',error,
-       'callId',call_id,'status',status,'durationMs',duration_ms,'cached',cached)
-       FROM agent_trace WHERE session=? AND kind='tool' ORDER BY id")?;
+    let mut q=db.prepare("SELECT turn,CASE WHEN kind='model' THEN
+       json_object('kind','model','name',name,'step',step,'status',status,'error',error,'durationMs',duration_ms)
+       ELSE json_object('name',name,'input',json(input),'output',json(output),'error',error,
+       'callId',call_id,'status',status,'durationMs',duration_ms,'cached',cached) END
+       FROM agent_trace WHERE session=? AND (kind='tool' OR (kind='model' AND status='error')) ORDER BY id")?;
     let mut rows = q.query([session])?;
     let mut groups = json!({});
     while let Some(row) = rows.next()? {
         let turn = row.get::<_, i64>(0)?.to_string();
-        let item: V = serde_json::from_str(&row.get::<_, String>(1)?)?;
+        let mut item: V = serde_json::from_str(&row.get::<_, String>(1)?)?;
+        if item["kind"] == "model" {
+            model_failure(&mut item);
+        }
         if groups[&turn].is_null() {
             groups[&turn] = json!([])
         }
@@ -75,7 +167,32 @@ pub(crate) fn read(db: &Connection, session: &str) -> ResultV {
             history["traces"][k] = v.clone();
         }
     }
+    if let Some(map) = history.as_object_mut() {
+        map.remove("recovery");
+    }
+    if let Some(turn) = history["messages"].as_array()
+        .and_then(|messages| messages.iter().rposition(|m| m["role"] == "user")) {
+        let state = recovery(db, session, turn)?;
+        if !state.is_null() {
+            history["recovery"] = state;
+        }
+    }
     Ok(history)
+}
+
+pub(crate) fn error_detail(body: &V) -> String {
+    let error = body.get("error").unwrap_or(body);
+    if let Some(text) = error.as_str() {
+        return text.to_owned();
+    }
+    ["message", "type", "code", "param"].iter().filter_map(|field| {
+        let value = &error[*field];
+        match value {
+            V::String(s) if !s.is_empty() => Some(format!("{field} = {s}")),
+            V::Number(n) => Some(format!("{field} = {n}")),
+            _ => None,
+        }
+    }).collect::<Vec<_>>().join("\n")
 }
 
 // Keep visible content and tool calls, never HTTP headers or private reasoning fields.
@@ -91,8 +208,8 @@ pub(crate) fn collect(output: &mut V, line: &str) {
             output[key] = chunk[key].clone()
         }
     }
-    if let Some(message) = chunk["error"]["message"].as_str() {
-        output["error"] = json!(message)
+    if !chunk["error"].is_null() {
+        output["error"] = json!(error_detail(&chunk));
     }
     let choice = &chunk["choices"][0];
     if !choice["finish_reason"].is_null() {
@@ -183,4 +300,43 @@ fn records_streamed_tool_calls_and_usage() {
     assert_eq!(out["usage"]["total_tokens"], 22);
     assert_eq!(out["content"], "结果");
     assert!(!out.to_string().contains("private"));
+}
+
+#[test]
+fn recovery_tracks_latest_attempt_and_committed_work_only() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(include_str!("../../schema.sql")).unwrap();
+    let history = json!({"messages":[{"role":"user","content":"test"},{"role":"assistant","content":"partial"}]});
+    db.execute("INSERT INTO assistant_sessions VALUES('s','demo',?,1)", [history.to_string()]).unwrap();
+    db.execute_batch("INSERT INTO agent_trace(session,turn,run_id,kind,name,status,error) VALUES
+        ('s',0,'a','run','assistant','error','generic'),
+        ('s',0,'a','model','model','error','timed out reading response');").unwrap();
+    let state = || read(&db, "s").unwrap()["recovery"].clone();
+    assert_eq!(state(), json!({"turn":0,"runId":"a","reason":"timeout"}));
+    db.execute("UPDATE agent_trace SET error='https://example.invalid?key=private: status code 400' WHERE kind='model'", []).unwrap();
+    let old = read(&db, "s").unwrap();
+    assert_eq!(old["traces"]["0"][0]["httpStatus"], 400);
+    assert!(!old.to_string().contains("private"));
+    assert_eq!(state(), json!({"turn":0,"runId":"a","reason":"rejected"}));
+    db.execute_batch("INSERT INTO agent_trace(session,turn,run_id,kind,name,status,call_id,input) VALUES
+        ('s',0,'b','run','assistant','running',NULL,NULL),
+        ('s',0,'b','tool','create_apply_plan','running','call1','{}'),
+        ('s',0,'b','confirmation','create_apply_plan','ok','call1','{\"request\":\"plan\"}');").unwrap();
+    assert!(state().is_null());
+    let tx = db.unchecked_transaction().unwrap();
+    upgrade(&tx).unwrap();
+    tx.commit().unwrap();
+    assert_eq!(state(), json!({"turn":0,"runId":"b","reason":"interrupted"}));
+    db.execute_batch("INSERT INTO operation_log(session,request,action,reason,before_json,after_json,receipt)
+        VALUES('s','plan','create_apply_plan','test','[]','[]','{}');").unwrap();
+    assert_eq!(state()["planId"], "plan");
+    db.execute_batch("INSERT INTO agent_trace(session,turn,run_id,kind,name,status)
+        VALUES('s',0,'c','run','assistant','cancelled');").unwrap();
+    assert_eq!(state()["reason"], "cancelled");
+    assert_eq!(state()["planId"], "plan");
+    db.execute("UPDATE agent_trace SET status='ok' WHERE run_id='c'", []).unwrap();
+    assert!(state().is_null());
+    db.execute_batch("UPDATE agent_trace SET status='error' WHERE run_id='c';
+        UPDATE assistant_sessions SET history=json_insert(history,'$.messages[#]',json_object('role','user','content','next'));").unwrap();
+    assert!(state().is_null());
 }

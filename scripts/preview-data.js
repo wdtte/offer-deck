@@ -29,6 +29,8 @@ const jobs = Array.from({ length: 47 }, (_, i) => {
   const body = "你好，我对" + title + "岗位很感兴趣，有相关项目经验，希望能进一步了解团队的工作。";
   return {
     id: 47 - i,
+    url: "https://example.invalid/job_detail/" + (47 - i) + ".html",
+    contacted: ["contacted", "applied", "sent"].includes(status) ? 1 : null,
     title,
     company,
     location,
@@ -79,6 +81,9 @@ if (new URLSearchParams(location.search).get("history") === "long") {
   }
 }
 const drafts = new Map();
+const previewTraces = [];
+const previewPools = new Map();
+const previewPlans = new Map();
 const sessions = new Map(
   topics.map((title, i) => [
     "demo" + i,
@@ -187,19 +192,83 @@ recordActivity("info", "浏览器连接", "上次连接已断开", 180000);
 recordActivity("info", "浏览器检测", "默认浏览器为 Google Chrome");
 recordActivity("warning", "扩展检测", "未检测到 Applyst 扩展");
 
-const plan = new Map([[46, { item: 1, date: "2026-12-16", time: "10:30" }]]);
+const today = new Date().toLocaleDateString("sv-SE",{timeZone:"Asia/Shanghai"});
+const progress = {day:today,completed:0,scheduled:2,paused:false,
+  attempts: 3, claimedJobs: 2, failedJobs: 2, get plannedJobs() { return this.scheduled + this.failedJobs; },
+  get used() { return this.attempts + [...plan.values()].filter(r => r.status === "ready").length; }};
+const plan = new Map([
+  [46, { item: 1, date: today, priority:1 }],
+  [47, { item: 4, date: today, priority:4, status:"failed", task:201, resettable:true, result:"未找到招聘者标识" }],
+  [38, { item: 5, date: today, priority:5, status:"failed", task:202, resettable:true, result:"未找到沟通入口" }],
+  [45, { item: 2, date: today, priority:2 }],
+  [43, { item: 3, date: "2025-01-01", priority:3, status:"expired" }],
+]);
+let lastReturn;
 async function mock(op, p) {
   const row = jobs.find((j) => j.id === p.id);
   switch (op) {
+    case "delivery_progress":return progress;
+    case "batch_pause": progress.paused=p.paused; return true;
+    case "batch_reset_failed":
+      if (p.items.some(r => !plan.get(r.id)?.resettable || plan.get(r.id).task !== r.task)) throw Error("计划已变化");
+      for (const r of p.items) {
+        Object.assign(plan.get(r.id), {status:"planned",date:today,task:null,resettable:false,result:null});
+        progress.scheduled++;
+        progress.failedJobs--;
+      }
+      return true;
+    case "batch_skip": {
+      const items = p.items ?? [p];
+      if (!items.length || new Set(items.map(item=>item.item)).size !== items.length ||
+          items.some(({id,item,date}) => {
+            const entry = plan.get(id);
+            return !entry || entry.item !== item || (date && date !== entry.date) ||
+              jobs.find(job=>job.id===id)?.contacted;
+          })) throw Error("计划已变化，本次未取消，请重新选择");
+      lastReturn = items.map(({id}) => ({
+        id, entry: { ...plan.get(id) }, row: { ...jobs.find(job => job.id === id) }
+      }));
+      progress.undo = { token:crypto.randomUUID(), count:items.length };
+      for (const {id} of items) {
+        const entry = plan.get(id);
+        if (entry.date === today) progress.scheduled--;
+        plan.delete(id);
+        Object.assign(jobs.find(job=>job.id===id), {status:"new", body:"", confirmed:null, task:null});
+      }
+      version++;
+      return progress.undo;
+    }
+    case "batch_undo_skip": {
+      if (!lastReturn || p.token !== progress.undo?.token ||
+          lastReturn.some(({id}) => plan.has(id) || jobs.find(job => job.id === id)?.status !== "new"))
+        throw Error("岗位已变化，无法撤销");
+      const restored = lastReturn.map(({id,entry,row}) => {
+        if (entry.status === "ready") entry.status = "planned";
+        if (entry.date === today) progress.scheduled++;
+        plan.set(id,entry);
+        Object.assign(jobs.find(job => job.id === id),row);
+        return {id,item:entry.item};
+      });
+      lastReturn = undefined;
+      delete progress.undo;
+      version++;
+      return restored;
+    }
+    case "batch_preview": return {...progress,rows:(await mock("plan_rows",{})).filter(r=>r.date===today && r.status==="planned")};
+    case "batch_authorize":
+      if(!p.confirmed) throw Error("请确认");
+      for(const r of p.expected.rows) plan.get(r.id).status="ready";
+      return true;
     case "plan_rows":
-      return jobs.filter(j => [47,46,42,41,40].includes(j.id) && j.status !== "ignored").map(j => ({
+      return jobs.filter(j => (j.task || plan.has(j.id)) && j.status !== "ignored").map(j => ({
         ...j, source: sessions.get("demo0")?.title, session: "demo0", item: null, date: null,
-        ...plan.get(j.id), time: plan.get(j.id)?.time || (j.task ? "14:00" : null), draft: j.body, body: j.confirmed ?? j.body,
-        status: j.task ? j.status : plan.has(j.id) ? "planned" : "candidate",
+        ...plan.get(j.id), time: plan.get(j.id)?.time || (j.task ? "14:00" : null), draft: j.body, body: j.confirmed ?? plan.get(j.id)?.body ?? j.body,
+        status: j.task ? j.status : plan.get(j.id)?.status || ("planned"),
       }));
     case "plan_save":
     case "plan_enqueue":
-      plan.set(p.id, { item: p.item || p.id, date: p.date, time: p.time || "09:30" });
+      if (!p.item || plan.get(p.id)?.item !== p.item) throw Error("请先制定投递计划");
+      plan.set(p.id, { ...plan.get(p.id), date: p.date, body:p.body, attach:p.attach });
       await mock("save", p);
       if (op === "plan_enqueue") await mock("confirm", p);
       return true;
@@ -220,12 +289,20 @@ async function mock(op, p) {
       }
       return { ...connector, logs: [...connector.logs] };
     case "session_list":
-      return [...sessions].map(([id, { title }]) => ({ id, title }));
-    case "session_read":
-      return sessions.get(p.session);
+      return [...sessions].map(([id, { title, messages }]) => ({ id, title: messages.find(m => m.role === "user")?.content || title }));
+    case "session_read": {
+      const data = sessions.get(p.session);
+      const traces = structuredClone(data.traces);
+      const entries = previewTraces.filter(t => t.session === p.session);
+      for (const t of entries.filter(t => t.kind === "tool" || t.kind === "model")) (traces[t.turn] ??= []).push(t);
+      const run = entries.findLast(t => t.kind === "run");
+      const recovery = run && ["error", "cancelled"].includes(run.status)
+        ? { turn: run.turn, reason: run.status, runId: run.run_id } : undefined;
+      return { ...data, traces, recovery };
+    }
     case "session_jobs":
       return {
-        pool: p.session === "demo0" ? [47] : [],
+        pool: previewPools.get(p.session) ?? (p.session === "demo0" ? [47] : []),
         results: [],
         drafts: drafts.get(p.session) ?? {},
       };
@@ -239,8 +316,31 @@ async function mock(op, p) {
       drafts.delete(p.session);
       return sessions.delete(p.session);
     case "assistant_rows":
-      return jobs.filter((j) => p.ids?.includes(j.id));
+      return jobs.filter((j) => p.ids?.includes(j.id) && !j.contacted);
     case "agent_tool":
+      if (p.name === "get_plan" && previewPlans.has(p.session)) return previewPlans.get(p.session);
+      if (p.name === "mark_jobs" && p.args.status === "candidate" || p.name === "create_apply_plan") {
+        const planning = p.name === "create_apply_plan";
+        const rows = p.args.target.job_ids.map((id, i) => {
+          const option = p.args.options?.find(o=>o.job_id===id);
+          const greeting = option?.use_draft ? drafts.get(p.session)?.[id] : option?.greeting || "";
+          const attach = option?.attach ?? p.args.attach ?? false;
+          return {
+          greeting, attach, scheduled_date:p.args.start_date,
+          ...jobs.find(j => j.id === id), from: planning ? "candidate" : "new",
+          to: planning ? "planned" : "candidate", priority:i+1, date:p.args.start_date,
+          items:planning ? [{plan:p.request, date:p.args.start_date, priority:i+1, status:"pending", greeting, attach}] : []
+        }});
+        if (p.commit && !p.args.dry_run) {
+          if (planning) {
+            previewPlans.set(p.session,{...p.args,plan_id:p.request,rows,total:rows.length});
+            for (const r of rows) plan.set(r.id,{session:p.session, item:1000+r.id,date:r.scheduled_date,priority:r.priority,body:r.greeting,attach:r.attach});
+          }
+          else previewPools.set(p.session,[...new Set([...(previewPools.get(p.session) ?? (p.session === "demo0" ? [47] : [])),...p.args.target.job_ids])]);
+        }
+        return {rows, changed:rows.length, plan_id:planning ? p.request : undefined};
+      }
+      if (p.name === "sync_status") return { day: today, added: jobs.length, active: running };
       if (p.name === "context") return { total: jobs.length };
       if (p.name === "get_resume") return { 可用: true, 文件名: "模拟简历", 内容: settings.resume };
       if (p.name === "search_jobs") {
@@ -252,8 +352,9 @@ async function mock(op, p) {
         return { rows: p.session === "demo0" ? [jobs[0], jobs[4], jobs[16]] : [] };
       break;
     case "trace_start":
-      return 1;
+      return previewTraces.push({ ...p, status: "running" });
     case "trace_finish":
+      Object.assign(previewTraces[p.id - 1], p);
       return true;
     case "settings":
       return settings;
@@ -285,8 +386,14 @@ async function mock(op, p) {
         recordActivity("info", "推荐采集", "采集已停止");
       }
       return running;
+    case "open_chat":
+      if (!row?.exchanged) throw Error("未发现交换记录");
+      return true;
+    case "open":
+      if (!jobs.some(job => job.url === p.url)) throw Error("无效的模拟岗位");
+      return true;
     case "job_detail":
-      return row;
+      return { ...row };
     case "ignore_many": {
       const selected = jobs.filter(
         (j) => p.ids.includes(j.id) && ["new", "draft"].includes(j.status),
@@ -300,6 +407,11 @@ async function mock(op, p) {
       version++;
       return true;
     case "detail_status":
+      if (row.id === 47) {
+        row.contacted = 1;
+        row.exchanged = true;
+        row.status = "contacted";
+      } else if (row.id % 2 === 0) row.contacted ??= 0;
       row.activityLabel = "刚刚活跃";
       row.observedAt = Math.floor(Date.now() / 1000);
       version++;
@@ -346,6 +458,30 @@ window.__TAURI__ = {
         }
         // Exercise the real tool and Markdown render paths with synthetic stream chunks.
         const last = p.messages.at(-1);
+        if (last.content === "模拟 API 报错") {
+          previewTraces.push({ ...p.trace, name: "preview", kind: "model", status: "error",
+            httpStatus: 429, durationMs: 146, error: "rate_limit_exceeded\nToo many requests. Please retry later." });
+          throw Error("HTTP 429");
+        }
+        if (p.messages.findLast(m=>m.role==="user")?.content === "帮我做一个投递计划") {
+          const steps = [
+            ["get_resume",{}],["search_jobs",{}],
+            ["mark_jobs",{target:{job_ids:jobs.filter(j=>!j.contacted).slice(0,30).map(j=>j.id)},status:"candidate",reason:"模拟匹配",dry_run:true}],
+            ["create_apply_plan",{daily:30,start_date:today,end_date:today,rule:"selection",reason:"模拟排期",dry_run:true}]
+          ];
+          const step = p.messages.slice(p.messages.findLastIndex(m=>m.role==="user")).filter(m=>m.role==="tool").length;
+          if (steps[step] && p.tools?.length) {
+            const [name,args] = steps[step];
+            sendChunk({tool_calls:[{index:0,id:"planning_"+step,type:"function",function:{name,arguments:JSON.stringify(args)}}]});
+            sendChunk({},"tool_calls");
+          } else {
+            sendChunk({content:"模拟回复"});
+            sendChunk({},"stop");
+          }
+          channel.onmessage("data: [DONE]\n\n");
+          channel.onmessage(null);
+          return;
+        }
         const search = last.role === "user" && last.content === "工具流式测试";
         const afterSearch = last.role === "tool";
         const longReply = last.content === "长回复测试" || afterSearch;

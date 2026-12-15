@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { CalendarDays, CircleAlert, Clock3, ListChecks, Sparkles } from "lucide-react";
+import { CalendarDays, CircleAlert, Pause, Play, Undo2, CalendarX2, ListChecks, Sparkles } from "lucide-react";
 import { toast } from "sonner";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -21,6 +21,9 @@ import {
 } from "@/components/ui/empty";
 import { Field, FieldDescription, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
+import { Checkbox } from "@/components/ui/checkbox";
+import { Progress } from "@/components/ui/progress";
+import { Resume } from "./preferences";
 import { Spinner } from "@/components/ui/spinner";
 import {
   Table,
@@ -51,45 +54,58 @@ type Row = Recruiter & {
   ready: number;
   authorized: number;
   status: string;
+  resettable?: boolean;
+  attach?: boolean;
+  task?: number;
+  priority?: number;
+  result?: string;
+  stages?: string;
 };
 
 const labels: Record<string, string> = {
-  candidate: "待安排",
   planned: "已排期",
-  queued: "待投递",
+  failed: "执行失败",
+  queued: "旧任务", ready: "已授权", expired: "已过期",
   sending: "投递中",
   review: "待核实",
   sent: "已发送",
-  skipped: "已跳过",
+  cancelled: "已取消",
+  contacted: "已沟通",
   done: "已完成",
 };
 const groups = {
   "": "全部状态",
-  candidate: "待安排",
+  today: "今日计划",
+  todaySent: "今日实际发送",
+  todayFailed: "今日执行失败",
+  todayReview: "今日待核实",
+  failed: "执行失败",
   planned: "已排期",
-  queue: "投递队列",
+  ready: "已授权", review: "待核实", expired: "已过期", sending: "投递中", queued: "旧任务",
   closed: "已结束",
 };
 function group(row: Row) {
-  if (["candidate", "planned"].includes(row.status)) return row.status;
-  return ["queued", "sending", "review"].includes(row.status) ? "queue" : "closed";
+  return row.status in groups ? row.status : "closed";
 }
 
+type Day = {day:string; used:number; scheduled:number; paused:boolean; exhausted:boolean; reason:string; completed:number;
+  plannedJobs?:number; failedJobs?:number; attempts?:number; claimedJobs?:number; reviewJobs?:number};
+type Batch = {day:string; rows:Row[]; image:string; filename:string; used:number};
 function Editor({ row, close }: { row: Row; close: () => void }) {
   const [body, edit] = useState(row.body);
-  const [original] = useState(() => row.date || new Date().toLocaleDateString("sv-SE"));
+  const [original] = useState(() => row.date || new Date().toLocaleDateString("sv-SE",{timeZone:"Asia/Shanghai"}));
   const [date, schedule] = useState(original);
-  const [time, scheduleTime] = useState(row.time || "09:30");
+  const [attach, include] = useState(!!row.attach);
   const [busy, lock] = useState("");
   const [error, warn] = useState("");
   const [discard, ask] = useState(false);
-  async function act(op: "plan_save" | "plan_enqueue" | "ai") {
+  async function act(op: "plan_save" | "ai") {
     if (busy) return;
     lock(op);
     warn("");
     try {
       if (op === "ai") {
-        edit(await call("ai", { id: row.id, profile: localStorage.profile || "" }));
+        edit(await call("ai", { id: row.id, profile: localStorage.profile || "", template: localStorage.planTemplate || "" }));
         return;
       }
       await call(op, {
@@ -97,9 +113,10 @@ function Editor({ row, close }: { row: Row; close: () => void }) {
         session: row.session,
         item: row.item,
         date,
-        time,
+        attach,
         body: body.trim(),
         expected: {
+          attach: !!row.attach,
           title: row.title,
           company: row.company,
           body: row.body,
@@ -109,7 +126,7 @@ function Editor({ row, close }: { row: Row; close: () => void }) {
       });
       refreshJobs();
       close();
-      toast.success(op === "plan_save" ? "已保存计划" : "已加入投递队列，尚未授权");
+      toast.success("已保存计划");
     } catch (e) {
       warn(String(e));
     } finally {
@@ -118,7 +135,7 @@ function Editor({ row, close }: { row: Row; close: () => void }) {
   }
   function dismiss() {
     if (busy) return;
-    if (body !== row.body || date !== original) ask(true);
+    if (body !== row.body || date !== original || attach !== !!row.attach) ask(true);
     else close();
   }
   return (
@@ -140,18 +157,10 @@ function Editor({ row, close }: { row: Row; close: () => void }) {
               value={date}
               onChange={(e) => schedule(e.target.value)}
             />
-            <FieldDescription>计划将按此日期排序。</FieldDescription>
+            <FieldDescription>北京时间，当日授权后按核对顺序执行。</FieldDescription>
           </Field>
           <Field>
-            <FieldLabel htmlFor="plan-time">计划时间</FieldLabel>
-            <Input
-              type="time"
-              id="plan-time"
-              disabled={!!busy}
-              value={time}
-              onChange={(e) => scheduleTime(e.target.value)}
-            />
-            <FieldDescription>精确到分钟。自动打招呼仍在调研，当前不会按此时间发送。</FieldDescription>
+            <FieldLabel><Checkbox checked={attach} onCheckedChange={v=>include(v===true)} />附上图片简历</FieldLabel>
           </Field>
           <Field>
             <div className="flex items-center justify-between gap-2">
@@ -175,7 +184,7 @@ function Editor({ row, close }: { row: Row; close: () => void }) {
             />
             <FieldDescription>
               {row.ready
-                ? (activityWarning(row) || "") + "此处仅投递文字。如需附上简历，请在岗位详情中操作。"
+                ? (activityWarning(row) || "") + "留空使用平台默认招呼。"
                 : "缺少招聘者信息，请打开岗位详情补采。"}
             </FieldDescription>
           </Field>
@@ -190,12 +199,7 @@ function Editor({ row, close }: { row: Row; close: () => void }) {
           <Button variant="outline" disabled={!!busy || !date} onClick={() => act("plan_save")}>
             保存计划
           </Button>
-          <Button
-            disabled={!!busy || !date || !body.trim() || !row.ready}
-            onClick={() => act("plan_enqueue")}
-          >
-            加入投递队列
-          </Button>
+
         </DialogFooter>
         <Confirm
           open={discard}
@@ -210,8 +214,96 @@ function Editor({ row, close }: { row: Row; close: () => void }) {
   );
 }
 
+type Returnable = Row & { item: number };
+function canReturn(row: Row): row is Returnable {
+  return row.item != null && ["planned", "ready", "expired"].includes(row.status);
+}
+function canReset(row: Row): row is Returnable {
+  return row.status === "failed" && row.item != null && !!row.task && row.resettable === true;
+}
+function selectable(row: Row): row is Returnable {
+  return canReturn(row) || canReset(row);
+}
+function selectionKey(row: Row) {
+  return JSON.stringify([row.session, row.id, row.item, row.date, row.status, row.task]);
+}
+
 export function Plans({ inspect }: { inspect: (id: number) => void }) {
   const [rows, setRows] = useState<Row[]>();
+  const [day,update] = useState<Day>();
+  const [batch,review] = useState<Batch>();
+  const [confirmed,check] = useState(false);
+  const [busy,lock] = useState(false);
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [undo, setUndo] = useState<{ token: string; count: number }>();
+  async function restorePlans() {
+    if (!undo || busy) return;
+    lock(true);
+    try {
+      const items: { item: number; id: number }[] = await call("batch_undo_skip", { token: undo.token });
+      window.dispatchEvent(new CustomEvent("plan-restored", { detail: items.map(row => row.item) }));
+      setUndo(undefined);
+      setSelected(new Set());
+      toast.success("已恢复 " + items.length + " 项排期，投递前需重新授权");
+    } catch (error) {
+      toast.error(String(error));
+    } finally {
+      lock(false);
+      refreshJobs();
+    }
+  }
+  const [returning, setReturning] = useState<Returnable[]>([]);
+  const [resetting, setResetting] = useState<Returnable[]>([]);
+  async function resetPlans() {
+    if (busy || !resetting.length) return;
+    lock(true);
+    try {
+      const items = resetting.map(({ id, item, task }) => ({ id, item, task }));
+      await call("batch_reset_failed", { items, day: day?.day });
+      setSelected(new Set());
+      select("planned");
+      toast.success("已恢复 " + items.length + " 项今日排期，投递前需重新授权");
+    } catch (error) {
+      toast.error(String(error));
+    } finally {
+      setResetting([]);
+      lock(false);
+      refreshJobs();
+    }
+  }
+  async function cancelPlans() {
+    if (busy || !returning.length) return;
+    const items = returning.map(({ id, item, date, task }) => ({ id, item, date, task: task ?? null }));
+    lock(true);
+    try {
+      const receipt = await call("batch_skip", { items });
+      if (receipt?.token) setUndo({ token: receipt.token, count: items.length });
+      window.dispatchEvent(new CustomEvent("plan-returned", { detail: items.map(row => row.item) }));
+      toast.success("已取消 " + items.length + " 项计划，岗位已退回待处理");
+      setSelected(new Set());
+    } catch (error) {
+      setSelected(new Set());
+      toast.error(String(error));
+    } finally {
+      setReturning([]);
+      lock(false);
+      refreshJobs();
+    }
+  }
+  async function action(op:string, params:object={}) {
+    if(busy)return;
+    lock(true);
+    try {
+      const data=await call(op,params);
+      if(op==="batch_preview"){review(data);check(false)}
+      else {
+        review(undefined);
+        refreshJobs();
+        if (op === "batch_authorize") setSelected(new Set());
+      }
+    } catch(e){toast.error(String(e)); review(undefined)}
+    finally{lock(false)}
+  }
   const [filter, select] = useState("");
   const [editing, edit] = useState<Row>();
   const [error, warn] = useState("");
@@ -220,9 +312,17 @@ export function Plans({ inspect }: { inspect: (id: number) => void }) {
     async function load() {
       const current = ++serial;
       try {
+        const info = await call("delivery_progress");
         const data = await call("plan_rows");
         if (serial === current) {
-          setRows(data);
+          setRows(data.filter((row: Row) => row.status !== "candidate"));
+          setUndo(info.undo ?? undefined);
+          const eligible = new Set<string>(data.filter(selectable).map(selectionKey));
+          setSelected(previous => {
+            const current = [...previous].filter(key => eligible.has(key));
+            return current.length === previous.size ? previous : new Set(current);
+          });
+          update(info);
           warn("");
         }
       } catch (e) {
@@ -238,40 +338,133 @@ export function Plans({ inspect }: { inspect: (id: number) => void }) {
       window.removeEventListener("inbox-refresh", load);
     };
   }, []);
-  const visible = rows?.filter((r) => !filter || group(r) === filter);
+  const todayRows = rows?.filter(r => r.date === day?.day) ?? [];
+  const pendingReview = day?.reviewJobs ?? todayRows.filter(r => r.status === "review").length;
+  const failed = day?.failedJobs ?? todayRows.filter(r => r.status === "failed").length;
+  const planned = day?.plannedJobs ?? (day?.scheduled ?? 0) + failed;
+  function changeFilter(value: string) {
+    select(value);
+    setSelected(new Set());
+  }
+  const visible = rows?.filter(r => {
+    if (!filter.startsWith("today")) return !filter || group(r) === filter;
+    if (r.date !== day?.day || r.status === "cancelled") return false;
+    if (filter === "todaySent") return r.status === "sent" || r.status === "done";
+    if (filter === "todayFailed") return r.status === "failed";
+    if (filter === "todayReview") return r.status === "review";
+    return true;
+  });
+  const eligible = visible?.filter(selectable) ?? [];
+  const chosen = eligible.filter(row => selected.has(selectionKey(row)));
+  const retry = chosen.filter(canReset);
+  const cancel = chosen.filter(canReturn);
+  function toggle(row: Row, checked: boolean) {
+    setSelected(previous => {
+      const next = new Set(previous);
+      if (checked) next.add(selectionKey(row));
+      else next.delete(selectionKey(row));
+      return next;
+    });
+  }
   return (
-    <main aria-label="投递计划" className="mx-auto flex max-w-5xl flex-col gap-6 px-4 py-6 sm:px-8">
+    <main aria-label="投递计划" className="mx-auto flex h-full min-h-0 max-w-5xl flex-col gap-4 overflow-hidden p-4 sm:gap-6 sm:px-8 sm:py-6">
       <header data-tauri-drag-region className="flex flex-wrap items-center gap-3">
         <h1 className="text-xl font-semibold">投递计划</h1>
         {!native && <Badge variant="outline">模拟预览</Badge>}
         <div className="ml-auto">
           <div className="flex items-center gap-2">
-            <Button
-              variant={filter === "queue" ? "default" : "outline"}
-              size="sm"
-              onClick={() => select(filter === "queue" ? "" : "queue")}
-            >
-              <ListChecks data-icon="inline-start" />
-              投递队列
-            </Button>
-            <Choice label="投递状态" value={filter} onChange={select} options={groups} />
+            <Choice label="投递状态" value={filter} onChange={changeFilter} options={groups} />
           </div>
         </div>
       </header>
-      <Alert>
-        <Clock3 />
-        <AlertDescription>计划时间精确到分钟；自动打招呼尚未启用，入队后仍需逐岗位核对与授权。</AlertDescription>
-      </Alert>
+      {day && <section className="flex flex-col gap-3">
+        <div className="flex flex-wrap items-center gap-3">
+          <h2 className="font-medium">{day.day} · 北京时间</h2>
+          <div className="ml-auto flex flex-wrap gap-2">
+            <Button variant="outline" disabled={busy||day.exhausted} onClick={()=>action("batch_pause",{paused:!day.paused,day:day.day})}>
+              {day.paused?<Play/>:<Pause/>}{day.paused?"恢复执行":"暂停执行"}
+            </Button>
+            <Button disabled={busy||day.exhausted||!rows?.some(r=>r.date===day.day && r.status==="planned")} onClick={()=>action("batch_preview")}>
+              <ListChecks/>核对今日投递
+            </Button>
+          </div>
+        </div>
+        <div role="group" aria-label="今日投递筛选" className="flex flex-wrap items-center gap-1 tabular-nums">
+          {([
+            ["today", "今日计划", planned],
+            ["todaySent", "实际发送", day.completed],
+            ["todayFailed", "执行失败", failed],
+            ["todayReview", "待核实", pendingReview],
+          ] as const).map(([key, title, count]) => (
+            <Button key={key} type="button" size="sm" variant={filter === key ? "secondary" : "ghost"}
+              aria-pressed={filter === key} onClick={() => changeFilter(filter === key ? "" : key)}>
+              {title}
+              {key === "todayReview" && count > 0
+                ? <Badge variant="destructive">{count}</Badge>
+                : <span className="font-semibold">{count}</span>}
+            </Button>
+          ))}
+        </div>
+        <Progress aria-label="今日发送进度" value={planned?100*day.completed/planned:0}/>
+        <FieldDescription>
+          {day.claimedJobs != null && `领取 ${day.claimedJobs} 个岗位，`}{day.attempts != null && `共 ${day.attempts} 次 · `}本地预算 {day.used} / 150 · 平台额度{day.exhausted?"已耗尽":"以平台实际提示为准"}{day.paused?" · 已暂停，已领取的岗位仍可能完成":""}
+        </FieldDescription>
+        {day.reason && <Alert><AlertDescription>{day.reason}</AlertDescription></Alert>}
+      </section>}
+      {batch && <Dialog open onOpenChange={v=>!v&&!busy&&review(undefined)}>
+        <DialogContent className="max-h-[90dvh] sm:max-w-2xl">
+          <DialogHeader>
+            <DialogTitle>核对今日投递 · {batch.rows.length} 个岗位</DialogTitle>
+            <DialogDescription>{batch.day} 北京时间当天有效 · 本地剩余预算 {150-batch.used}。{native?"授权后扩展会按以下顺序真实发起沟通。":"模拟数据，不会发出消息。"}使用专属招呼前请关闭平台自动招呼。</DialogDescription>
+          </DialogHeader>
+          <div className="flex max-h-[45vh] flex-col gap-3 overflow-auto">
+            {batch.rows.map((r,i)=><article key={r.item} className="border-b pb-3 text-sm wrap-anywhere">
+              <strong>{i+1}. {r.title} · {r.company} · #{r.id}</strong>
+              <FieldDescription>{recruiter(r)} · {r.attach?batch.filename:"无附件"}</FieldDescription>
+              <p className="whitespace-pre-wrap">{r.body||"平台默认招呼（由平台决定内容）"}</p>
+            </article>)}
+            {batch.image && <Resume image={batch.image} filename={batch.filename}/>}
+          </div>
+          <FieldLabel><Checkbox checked={confirmed} onCheckedChange={v=>check(v===true)}/>已核对账号、平台额度、全部岗位、招呼和附件</FieldLabel>
+          <DialogFooter><Button variant="outline" disabled={busy} onClick={()=>review(undefined)}>取消</Button>
+            <Button disabled={busy||!confirmed} onClick={()=>action("batch_authorize",{expected:batch,confirmed:true})}>授权今日 {batch.rows.length} 个岗位</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>}
       {error && (
         <Alert variant="destructive">
           <CircleAlert />
           <AlertDescription>{error}</AlertDescription>
         </Alert>
       )}
+      {undo && (
+        <div className="flex shrink-0 items-center justify-between gap-2">
+          <span className="text-sm text-muted-foreground">上次取消了 {undo.count} 项投递计划</span>
+          <Button size="sm" variant="outline" disabled={busy} onClick={restorePlans}>
+            <Undo2 data-icon="inline-start" />撤销
+          </Button>
+        </div>
+      )}
+      {resetting.length > 0 && (
+        <Confirm open onOpenChange={open => { if (!open) setResetting([]); }}
+          title={"重置 " + resetting.length + " 个失败岗位？"}
+          description="恢复为今日已排期、未授权，保留原招呼和附件选项。不会自动发送。"
+          action="重置为未投递" onConfirm={resetPlans} />
+      )}
+      {returning.length > 0 && (
+        <Confirm
+          open
+          onOpenChange={open => { if (!open) setReturning([]); }}
+          title={"取消 " + returning.length + " 项投递计划？"}
+          description="所选岗位将退回「全部岗位」的「待处理」，同时撤销对应的待执行授权。其他计划保持不变。"
+          action="确认退回待处理"
+          onConfirm={cancelPlans}
+        />
+      )}
       {!visible ? (
         !error && <Spinner />
       ) : !visible.length ? (
-        <Empty>
+        <Empty className="min-h-0 overflow-auto">
           <EmptyHeader>
             <EmptyMedia variant="icon">
               <CalendarDays />
@@ -280,64 +473,97 @@ export function Plans({ inspect }: { inspect: (id: number) => void }) {
             <EmptyDescription>
               {rows?.length
                 ? "切换状态查看其他安排。"
-                : "在聊天中把感兴趣的岗位加入候选，即可在这里安排投递。"}
+                : "候选尚未排期。请在聊天中让助手制定投递计划。"}
             </EmptyDescription>
           </EmptyHeader>
         </Empty>
       ) : (
-        <Table aria-label="投递安排">
-          <TableHeader>
+        <div className="flex min-h-0 flex-1 flex-col gap-2">
+          <div className="flex shrink-0 flex-wrap items-center gap-2">
+            <span className="mr-auto text-sm text-muted-foreground tabular-nums" aria-live="polite">
+              已选 {chosen.length} / {eligible.length} 项
+            </span>
+            {chosen.length > 0 && (
+              <Button size="sm" variant="ghost" disabled={busy} onClick={() => setSelected(new Set())}>
+                清空选择
+              </Button>
+            )}
+            <Button size="sm" variant="outline" disabled={busy || !retry.length}
+              onClick={() => setResetting(retry)}>
+              <Undo2 data-icon="inline-start" />重置为未投递{retry.length ? ` (${retry.length})` : ""}
+            </Button>
+            <Button size="sm" variant="outline" disabled={busy || !cancel.length}
+              onClick={() => setReturning(cancel)}>
+              <CalendarX2 data-icon="inline-start" />批量取消
+            </Button>
+          </div>
+        <Table key={filter} aria-label="投递安排" className="max-sm:table-fixed"
+          containerClassName="min-h-0 flex-1 overflow-auto overscroll-contain [scroll-padding-top:2.5rem]">
+          <TableHeader className="sticky top-0 z-10 bg-background">
             <TableRow>
+              <TableHead className="w-9">
+                <Checkbox aria-label="全选当前筛选中可操作的计划" disabled={busy || !eligible.length}
+                  checked={!chosen.length ? false : chosen.length === eligible.length ? true : "indeterminate"}
+                  onCheckedChange={value => setSelected(new Set(value === true ? eligible.map(selectionKey) : []))} />
+              </TableHead>
               <TableHead>岗位</TableHead>
-              <TableHead className="hidden sm:table-cell">计划时间</TableHead>
+              <TableHead className="hidden sm:table-cell">计划日期</TableHead>
               <TableHead className="hidden md:table-cell">打招呼用语</TableHead>
-              <TableHead>状态</TableHead>
-              <TableHead className="text-right">操作</TableHead>
+              <TableHead className="max-sm:w-16">状态</TableHead>
+              <TableHead className="text-right max-sm:w-24">操作</TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>
             {visible.map((r) => (
-              <TableRow key={JSON.stringify([r.session, r.id, r.item])}>
+              <TableRow key={selectionKey(r)} data-state={selected.has(selectionKey(r)) ? "selected" : undefined}>
+                <TableCell>
+                  <Checkbox aria-label={"选择 " + r.company + " " + r.title}
+                    disabled={busy || !selectable(r)} checked={selected.has(selectionKey(r))}
+                    onCheckedChange={value => toggle(r, value === true)} />
+                </TableCell>
                 <TableCell className="max-w-56 whitespace-normal">
                   <Button
                     variant="link"
                     className="h-auto max-w-full justify-start p-0"
                     onClick={() => inspect(r.id)}
                   >
-                    <span className="truncate">{r.title}</span>
+                    <span className="truncate max-sm:whitespace-normal max-sm:wrap-anywhere">{r.title}</span>
                   </Button>
                   <FieldDescription className="truncate">
                     {[r.company, salary(r.salary), recruiter(r)].filter(Boolean).join(" · ")}
                   </FieldDescription>
-                  <FieldDescription className="sm:hidden">{r.date}</FieldDescription>
+                  <FieldDescription className="whitespace-nowrap sm:hidden">{r.date}</FieldDescription>
                 </TableCell>
                 <TableCell className="hidden max-w-40 sm:table-cell">
-                  {r.date || "—"}{r.time ? " · " + r.time : ""}
+                  {r.date || "—"}{r.priority ? " · #" + r.priority : ""}
                   <FieldDescription className="truncate" title={r.source || undefined}>
                     {r.source}
                   </FieldDescription>
                 </TableCell>
                 <TableCell className="hidden max-w-48 truncate md:table-cell" title={r.body}>
-                  {r.body || "未填写"}
+                  {r.body || "平台默认招呼"}
+                  <FieldDescription>{r.attach ? "附简历截图" : "无附件"}</FieldDescription>
                 </TableCell>
                 <TableCell>
                   <Badge variant={r.status === "review" ? "destructive" : "secondary"}>
-                    {r.authorized ? "已授权" : labels[r.status]}
+                    {labels[r.status] || r.status}
                   </Badge>
+                  {r.result && <FieldDescription className="max-w-48 whitespace-normal wrap-anywhere">{r.result}</FieldDescription>}
+                  {r.stages && <FieldDescription className="max-w-48 whitespace-normal wrap-anywhere">{r.stages}</FieldDescription>}
                 </TableCell>
-                <TableCell className="text-right">
-                  {["candidate", "planned"].includes(r.status) ? (
+                <TableCell className="text-right whitespace-normal">
+                  {["planned","expired"].includes(r.status) ? (
                     <Button size="sm" variant="outline" onClick={() => edit(r)}>
-                      {r.item ? "编辑计划" : "安排投递"}
+                      编辑计划
                     </Button>
                   ) : (
                     <Button
                       size="sm"
-                      variant={r.status === "queued" && !r.authorized ? "default" : "outline"}
+                      variant="outline"
                       onClick={() => inspect(r.id)}
                     >
                       {r.status === "queued" && !r.authorized
-                        ? "核对并投递"
+                        ? "查看旧任务"
                         : r.status === "review"
                           ? "核实结果"
                           : "查看详情"}
@@ -348,6 +574,7 @@ export function Plans({ inspect }: { inspect: (id: number) => void }) {
             ))}
           </TableBody>
         </Table>
+        </div>
       )}
       {editing && <Editor row={editing} close={() => edit(undefined)} />}
     </main>

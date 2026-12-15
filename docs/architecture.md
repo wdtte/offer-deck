@@ -6,6 +6,12 @@
 
 沿用回环 HTTP 让扩展主动拉取任务，安装时只需配对，无需部署云端队列或注册 Native Messaging 主机。代价是固定端口需要单实例，配对码持有者可领取任务。协议变更要考虑 App 和扩展分别升级的时间差。
 
+## 扩展招呼文案
+
+桌面配置组件挂载和保存时通过 Tauri set_greeting_prompt 同步 localStorage.planTemplate，空白使用内置预设，仅缓存在进程内。以下两个回环 POST 都校验 X-Token。面板打开调用 /greeting_prompt，提交 `{}` 返回 `{"prompt":"…"}`。点击生成才调用 /greeting，提交 `{"prompt":"…"}`（去空白后 1 至 2000 字），返回 `{"text":"…"}`。面板编辑不回写。未配对或旧 App 返回 403，模板未就绪、并发生成、配置缺失、模型异常返回 400 和 `{"error":"…"}`，不自动重试。旧扩展继续使用原协议。
+
+独立线程直接请求配置的 /chat/completions，使用固定系统指令、提示词和简历文字，无工具、网页内容、图片或会话历史。扩展只收到预设和生成正文。无数据库迁移，不写 Agent 记录、投递计划或任务状态。
+
 ## 采集与参考实现
 
 参考 [autocast-boss-assistant v1.7.45 的源码快照](https://github.com/gstranded/autocast-boss-assistant/tree/82601b1/extension/content)。对照时先看 page-network-hook.js 对 fetch 和 XHR 的处理，再看 content-main.js 的 getJobCards、parseJobCard 和 listCardIdentityMismatch。借鉴的是网络与 DOM 双来源采集和操作前复核身份。本站点适配、队列与授权以本仓库代码为准。
@@ -26,17 +32,27 @@
 
 ## 两端契约
 
+桌面 batch_reset_failed 接收北京时间 day 和非空 items（id、item、task），仅允许 resettable_failures 中未发出、未沟通且无后续安排的失败岗位。事务写入 delivery_resets 并恢复今日 pending，返回 count，任一冲突整批回滚。旧回执保留，重置不产生授权，须重新核对。plan_rows 新增 resettable，旧接口缺省时禁用重置。delivery_progress.claimedJobs 按岗位去重，attempts 仍计每次领取。
+
+delivery_progress 增加 plannedJobs、failedJobs、reviewJobs 和 attempts。今日计划按北京时间合并有效排期和未取消的当日批次任务，按岗位去重，保留归档失败记录，failedJobs 按失败过的岗位去重。累计领取按 attempted 计次，包含领取后取消的任务。used 仍按已领取及排队中的授权计算本地预算。旧字段保留。扩展点击前最多观察 5 秒，仅在沟通入口唯一、岗位和招聘者匹配时点击一次。缺失、冲突和不匹配分别回报原因。
+
+开发重载脚本写入本地标记后，通过已配对的 POST /reload_check 请求立即检查。返回 true 只表示桌面端接受通知。带 X-Applyst-Reload: 1 的 /detail_wait 可收到字符串 reload，扩展只检查自身目录的有效标记，不领取投递。并发的普通唤醒保留给下次等待。旧扩展收到布尔值 false，旧桌面端不支持通知时保留定时检查。只有扩展重启后回传本次标记对应的回执才算重载成功。
+
 /jobs 的岗位可带 tags 字符串数组，来自岗位技能字段与页面技能标签。按岗位 ID 合并到 job_tags，忽略空值和 ASCII 大小写重复，缺省或空数组保留旧值。旧桌面忽略该字段。list 返回 tags 数组，供本地搜索和详情展示。标签缺失不触发补采。
 
 聊天页通过 /jobs 发送仅含 key、boss 和 activity（contact 或 resume）的记录。桌面只匹配已有岗位和招聘者，旧版跳过无标题且无 contacted 的记录。仅本人结构化简历卡片带已发送或已读标记时记录手动投递。jobs.first_seen 和 jobs.resume_seen 保存首次观察时间（UTC），不保存聊天正文，不创建投递或授权。列表返回 browserSeen、resumeSeen 和 appSent。执行中和待核实优先，普通沟通只撤销 queued。
 
 日常浏览时扩展每 2 秒检查可见页的沟通按钮，同时接收接口线索。独立于发现，首次明确或变为已沟通时通过 /jobs 上报仅含 key 和 contacted 的记录。按平台与岗位 ID 更新已有岗位，缺失岗位忽略，旧版桌面跳过无标题记录。沿用离线重试和原回执。已沟通不可降级，同一事务撤销尚未执行的 queued 任务。App 每 4 秒用 inbox_version 在固定连接检查 SQLite data_version，数据变化或当前页存在有效授权时刷新。
 
+从扩展 0.3.1 起，独立岗位详情页还会在页面变化、切换可见性和离开页面时检查沟通状态。识别可见的“继续沟通”按钮，或唯一聊天弹窗中本人消息的已发送、已读回执。弹窗缺少招聘者 ID 时允许按当前岗位 URL 上报，发现岗位或招聘者冲突时忽略弹窗。仅发送现有的 key 和 contacted，不携带聊天正文，不标记简历投递。补采复用同一判断逻辑。
+
+扩展 0.3.2 在 /jobs 中追加可选布尔值 exchanged。识别到同岗位的“有交换”时一并上报 contacted=true。App 在同一事务记录 job_exchanges 首次观察时间，沿用已沟通防重，不推断简历已发送。旧库启动时幂等建表，缺失字段保留历史。旧 App 可按 contacted 处理。job_detail 返回 exchanged，桌面 open_chat 仅接受有交换记录的岗位 ID，打开固定的 BOSS 私信列表，不从网页或模型接收跳转地址。
+
 配对扩展负责创建专窗，无需用户预先打开 BOSS 页面。启动和停止发现会唤醒后台监听。
 
-扩展内部 renderedDetail 消息携带目标 URL，页面返回渲染后的岗位、空值或 blocked。沿用 /jobs、/detail_done 和最近 100 条脱敏 detailLog。
+扩展内部 renderedDetail 消息携带目标 URL，页面返回渲染后的岗位、空值或 blocked。/detail_done 可附带 reason 和 http，桌面只将已知原因和状态码映射到固定日志文案。旧扩展缺省时保留通用提示，旧桌面忽略新字段。已关闭的补采专窗在下次请求时重新创建，页面跳转、验证、访问限制仍停止并保留现场。
 
-扩展通过 /detail_wait 长轮询等待手动补采，最长 18 秒。请求串行、起始间隔至少 5 秒，拒绝或跳转后暂停 60 秒。投递轮询独立。授权后也会唤醒等待中的扩展检查队列，能否领取仍由 /claim_v2 裁决。遇阻的新版扩展在 /discovery 停止请求中附带 blocked=true，供桌面记录固定提醒，旧版忽略此字段。
+扩展通过 /detail_wait 长轮询等待手动补采，最长 18 秒。请求串行、起始间隔至少 5 秒，拒绝或跳转后暂停 60 秒。投递轮询独立。授权后也会唤醒等待中的扩展检查队列，能否领取仍由 /claim_v3 裁决。遇阻的新版扩展在 /discovery 停止请求中附带 blocked=true，供桌面记录固定提醒，旧版忽略此字段。
 
 公司名可留空，扩展不等待公司名，Logo 也不参与补齐判定。桌面保留旧扩展使用的 companyHint 响应兼容性。
 
@@ -50,25 +66,31 @@
 | --- | --- | --- |
 | /ping | 用候选配对码请求，成功后保存 | 失败检查实例和配对 |
 | /jobs | 岗位数组，含 key、title 等 | 响应丢失时同批可能再次到达 |
-| /claim_v2 | 空对象，返回任务或 null | 领取会改变状态，不能当健康检查 |
+| /claim_v3 | 空对象，返回任务或 null | 领取会改变状态，不能当健康检查 |
 | /detail | 空对象，返回待补链接或空值 | 取得链接不代表已补齐 |
 | /result | id、state、detail | 回写失败时页面操作可能已发生 |
 
 ## 投递计划页面
 
-桌面 plan_rows 汇总各会话候选、未移除的计划和全局非取消投递。每个任务只展示一次。日期仅用于排序和排期。plan_save 和 plan_enqueue 接收 session、岗位 id、计划项 item（新建为空）、date、body 及 expected（原 title、company、body、draft 和 date）。在同一事务中核对会话归属、岗位、计划、草稿和状态，冲突或缺少入队资料时整体回滚。单独手动排期使用单项计划，修改 Agent 排期继续校验日期窗口和每日、每周上限。文案生成复用 ai，只有保存或入队才写入计划项 greeting。
+新计划默认当天 30 个，按北京时间执行，用户指定数量或排期时遵照指定条件。请求单日超 150 或当日剩余不足时拒绝，不自动顺延。delivery_progress.occupied 统计当天未移除排期及未被排期覆盖的已尝试或已领取额度，避免重复扣减。保留既有计划日期和授权流程。
 
-plan_enqueue 只冻结文字任务，不授予发送权限。核对复用岗位抽屉和 authorize，Agent 和扩展均无授权入口。删除会话时撤销该会话计划关联的未执行任务，保留已领取和历史任务。待核实需手工处理，sent 将对应岗位的待完成计划标为 done，skipped 标为 removed。
+桌面 plan_rows 仅汇总已保存排期、已授权任务及历史回执。候选和计划预览不占用预算，不进入投递计划。plan_save 和旧版 plan_enqueue 均要求已有 item，并复核 expected。create_apply_plan 在同一事务内保存排期、招呼和附件选择。新计划固定文案，更新候选草稿不会覆盖计划。启动时替换 revoke_draft 触发器，旧计划尚未固定招呼时保留修改前的内容。生成成功后，聊天中的 savedPlanId 标识对应的选择组件。「继续做投递计划」发起下一批规划，「去执行计划」只切换页面。delivery_progress 返回北京时间 day、跨会话排期 scheduled、本地占用 used、完成数 completed、待执行 ready、暂停 paused、平台耗尽 exhausted 和异常 issues。平台实际剩余额度未知。Agent 只可查询进度，不可授权。batch_pause 阻止下一次领取，batch_skip 接受非空 items 数组，每项含计划项 item、岗位 id、排期 date 和可空的授权任务 task，保留旧版单项调用。表头只全选当前筛选内已排期、已授权或已过期的计划，切换筛选清空选择。批量取消前核对每项排期、授权和执行状态，任一项已变化、已领取或重复则整批回滚。确认退回待处理后，系统在同一事务移出未领取的排期、撤销对应授权并释放名额。该会话没有其他有效排期时移出候选，保留搜索结果及其他会话的候选。历史计划项保留为 removed，不新增已跳过记录。已领取、待核实、已沟通或已发送的岗位不能退回。扩展执行时上报的 skipped 和历史手动跳过记录维持原义。
+
+投递计划仅表格内容滚动，表头、进度、筛选与批量操作保持可见。批量 batch_skip 返回 token、count，单项调用仍返回 true。plan_return_undo 只保存最近一次成功批量取消前后的本地快照，启动时自动建表，删除关联计划项时清除记录。delivery_progress.undo 返回可撤销批次的标识及数量。桌面 batch_undo_skip 按 token 检查当前状态，在同一事务内恢复原计划项、日期、顺序、文案、候选和本地草稿，保留附件选项。岗位或排期变化、额度冲突时整批回滚。已撤销的投递授权始终失效，过期的计划仍需改期。
 
 ## 投递与恢复
 
-[schema.sql](../schema.sql) 中 jobs.body 保存可编辑草稿，delivery_queue 冻结正文、招聘者、标题、公司、图片并保存授权期限。加入待投递生成 queued。用户逐条正式确认后开放 90 秒领取窗口，重启撤销未领取授权。该期限只约束领取，不能用超时推断消息未发。
+batch_preview 返回本地账号今日待授权岗位，按 priority 和计划项 id 排序，包含接收方、岗位、招呼和附件。只有桌面 batch_authorize 带 confirmed=true 且 expected 与重新读取的整批完全一致时，才在同一事务冻结快照并生成 ready（delivery_queue.queued 与 batch_tasks 关联）。修改岗位、文案、日期、附件撤销相应待执行任务。北京时间零点过期，未执行项回到过期计划。未来排期需到日核对。旧版任务启动时清除授权，/claim_v2 不可领取新任务。升级幂等增加 delivery_days、batch_tasks、plan_options、plan_skips 及跨会话每天 150 条的插入和改期检查。
+
+/claim_v3 仅原子领取当日未过期的首条符合领取条件的授权任务，返回 expires（Unix 秒）、platformDefault、body 和 image 等。空白招呼等待本人消息气泡，未确认则不补发。/result 另带 conversation、text、attachment（ok、none 或 unknown）和 quota。平台提示耗尽写入当日停止原因，跨日重新核对。领取后中断或 3 分钟无回执转 review，仅该岗位需人工核实，其他岗位可继续领取。启动时重建 eligible_queue 视图，旧待核实记录保留原状态。已领取项保守占用本地预算。
 
 | 当前状态 | 允许的下一状态 | 处理方式 |
 | --- | --- | --- |
 | queued | sending、cancelled | 领取或撤销，已沟通时避免再发 |
-| sending | sent、skipped、review | 核对原页、标题、招聘者和聊天窗口，继续沟通则跳过 |
-| review | sent、cancelled、skipped | 阻塞后续领取，先核对聊天记录 |
+| sending | sent、cancelled、review | 确认未发送或已沟通时归档并释放岗位 |
+| review | sent、cancelled | 保留回执，不自动重发该岗位，不阻塞其他岗位 |
+
+扩展点击前校验失败时仍以 review、precheckFailed=true 且三阶段均为 none、无 quota 上报。桌面端在同一事务将失败记录写入 delivery_outcomes（failed），撤销队列占位并移除本次排期，保留岗位原有沟通、草稿和简历状态。旧扩展的 skipped 回执表示已沟通，归档为 contacted。启动时迁移能确定未执行的旧 skipped 记录，保留原始回执和累计领取次数。未知结果仍需核实，归档后重新投递需重新授权。
 
 同账号同岗位最多一条未取消记录。sent 只表示观察到本人消息气泡，无法证明送达。文字已发但附件不明、页面跳转或结果回写中断时，禁止自动重发。若任务卡在 sending，先停止扩展再重启 App，按待核实流程处理。
 
@@ -96,13 +118,17 @@ job_state 记录手动跟进状态、原因、备注和自定义标签。手动�
 
 桌面聊天使用 agent_stream，接收 messages、tools 和 Tauri Channel。Rust 请求 stream=true，按行转发 SSE，收到 [DONE] 后通过通道发送 null。提前断流报错，保留已显示的文字，不自动重试。前端使用 streamText 消费增量，旧版 agent_chat 仍可调用。
 
-Tauri agent_chat 接收 messages 和 tools，Rust 使用偏好设置请求兼容 OpenAI 的 chat/completions，返回原始 JSON，失败时向界面报错。Vercel AI SDK 最多执行 16 步。assistant_rows 保留候选读取和旧版接口，搜索按数据库结构化月薪下限筛选。application_plan 复用 ai 逐条生成空白文案，失败可手动补写。
+Tauri agent_chat 接收 messages 和 tools，Rust 使用偏好设置请求兼容 OpenAI 的 chat/completions，返回原始 JSON，失败时向界面报错。Vercel AI SDK 最多执行 16 步，最后一步禁用工具并根据已有结果作答。同一工具连续失败两次后本轮停用。岗位搜索与聚合支持 experiences 多档匹配、exclude_titles 仅按标题排除，不接受模型提交的 SQL。assistant_rows 保留候选读取和旧版接口，搜索按数据库结构化月薪下限筛选。application_plan 复用 ai 逐条生成空白文案，失败可手动补写。
 
 ### 对话与执行记录
 
-assistant_sessions 继续保存标题、对话和界面状态。session_list 按最近写入排序。session_save 在发送和流结束时写 history，新版不再嵌套写入工具明细。session_read 从 agent_trace 还原按用户消息下标分组的 traces，保持原返回结构。session_delete 级联删除对应执行记录。恢复会话不重放调用，也不恢复用户授权。
+assistant_sessions 继续保存标题、对话和界面状态。session_list 按最近写入排序，标题取完整首条用户消息，缺失时使用原标题。用户在本机重命名优先。session_save 在发送和流结束时写 history，新版不再嵌套写入工具明细。session_read 从 agent_trace 还原按用户消息下标分组的 traces，保持原返回结构。session_delete 级联删除对应执行记录。打开会话不重放调用，也不恢复用户授权。
+
+最后一条用户消息的最新 run 超时、失败、达到步数上限、停止或意外中断时，session_read 提供可选 recovery，包含 turn、runId、reason 和本轮已落库的 planId 或 candidateIds。模型返回 HTTP 400 时 reason 为 rejected。聊天顶部通知提供「继续」按钮，点击后复核 runId，在原 turn 新建 run，保留已保存的部分回答。最近两个搜索结果集按原 ID 重新读取有限的岗位摘要，重新核对候选和计划预算。恢复请求将岗位摘要和已保存的部分回答作为只读资料附在原请求中，不向模型构造历史工具调用，不修改本地用户消息。写操作重新预览和确认，已保存的计划直接查看。确认记录须匹配 operation_log 才认定为已提交。恢复不触发投递授权或发送。流式模型请求连接超时 30 秒，单次写入和读取超时分别为 90 秒和 180 秒，非流式请求保持 90 秒总时限。
 
 单表 agent_trace 用 session、run_id 和 step 定位一次用户发送及其模型步骤，turn 是该用户消息在 history.messages 中的下标。kind 区分 run、model、tool 和 confirmation。工具与确认通过 call_id 关联。Tauri trace_start 传入上下文、类型、名称、参数和可选调用编号，返回行 ID。trace_finish 按 ID、session、run_id 更新仍在运行的记录，写回结果、错误与耗时。记录失败会报错，写操作结果有疑问时应先核对数据库。operation_log 仍负责撤销和幂等。
+
+session_read 的 traces 按执行顺序混排工具和失败的模型请求。模型错误项包含 kind=model、name、step、status、durationMs、可空的 httpStatus 和脱敏 error，不返回模型请求、响应正文或请求头。HTTP 错误仅解析至多 32 KiB 的 JSON，提取 message、type、code、param，流式错误沿用同一组字段。旧会话只有状态码时展示对应排查提示。错误详情不进入模型上下文。
 
 agent_stream 可带本地 trace 元数据。Rust 保存实际请求 JSON 和合并后的可见流式输出、调用参数及服务返回的 usage。请求头与本地 trace 字段不进入模型请求体。没有 trace 的旧客户端仍可调用。模型的下一步由 SDK 传递工具回执，跨轮只补充[受限摘要](tools.md#执行记录与模型上下文)。
 
@@ -110,13 +136,19 @@ agent_stream 可带本地 trace 元数据。Rust 保存实际请求 JSON 和合�
 
 assistant_jobs 按会话、类别和岗位保存候选、候选文案和最近搜索结果。session_jobs 返回 pool、results 和 drafts，session_set_jobs 按 session 和 kind 原子替换 ids，session_draft 按 session 和 id 保存正文，删除会话级联清理。legacy_pool 将旧 localStorage 候选迁入历史候选，成功后移除旧键。切换失败保留原视图并提示。
 
-聊天中的用户点击加入待投递才逐条 save 和 confirm，失败项保留，成功项无附件、无授权。工具不提供 authorize。扩展协议不变。
+聊天候选页可直接前往投递计划，无需单独入队。
 
 ## 招聘者资料
 
-推荐与详情岗位可选传 recruiterName、recruiterRole、recruiterActivity。旧扩展缺省时沿用同一招聘者资料，换人清除。桌面端随岗位事务写入新增的 recruiter_profiles 表，失败回滚。旧库启动时自动建表，旧记录未采集时显示未知。在线和刚刚活跃信号 15 分钟过期，小时级标签 1 小时过期，所有活跃标签跨本地日期过期。未识别的时间描述不推算为长期未活跃。列表和详情返回 activityLabel，详情 observedAt 为 Unix 秒。filters.activity 控制列表和跨页选择，activeFirst 控制排序。岗位列表返回 observedAt 与首次采集日期时间 date。Agent 的 collectedMinute、activityMinute 分别是本地时间的岗位首次采集和活跃度采集分钟。Agent 可指定 activity 排序，同等级优先活跃度采集较新的岗位，投递仍需逐条授权。
+推荐与详情岗位可选传 recruiterName、recruiterRole、recruiterActivity。旧扩展缺省时沿用同一招聘者资料，换人清除。桌面端随岗位事务写入新增的 recruiter_profiles 表，失败回滚。旧库启动时自动建表，旧记录未采集时显示未知。在线和刚刚活跃信号 15 分钟过期，小时级标签 1 小时过期，所有活跃标签跨本地日期过期。未识别的时间描述不推算为长期未活跃。列表和详情返回 activityLabel，详情 observedAt 为 Unix 秒。filters.activity 控制列表和跨页选择，activeFirst 控制排序。岗位列表返回 observedAt 与首次采集日期时间 date。Agent 的 collectedMinute、activityMinute 分别是本地时间的岗位首次采集和活跃度采集分钟。Agent 可指定 activity 排序，同等级优先活跃度采集较新的岗位，投递需当日整批授权。
 
-打开岗位抽屉时自动发起一次详情补采。手动刷新与 Agent 工具 refresh_recruiter_activity 共用同岗位的在途请求。工具接收单个岗位 id，返回 updated、activityLabel、activityMinute。未收到新的活跃度时间时 updated 为 false。沿用 prioritize_detail 和 detail_status，不触发投递授权。
+打开岗位抽屉时自动补采招聘者活跃度和沟通状态。手动刷新与 Agent 工具 refresh_recruiter_activity 共用同岗位的在途请求。工具接收单个岗位 id，返回 updated、activityLabel、activityMinute、contacted 和 contactChanged。updated 仅表示活跃度采集时间更新，contactChanged 仅比较刷新前后的本地沟通记录。沿用 prioritize_detail 和 detail_status，不触发投递授权。
+
+采集列表时按岗位 ID 缓存先于标题到达的沟通信号，首次入库也携带 contacted。详情页合并相同岗位且招聘者信息无冲突的接口记录和沟通按钮，正文齐全后最多再观察三轮，等候延迟加载的按钮。已有沟通证据优先于“立即沟通”，未观察到明确信号时省略 contacted 并保留本地记录。表格与抽屉标题点击只调用一次系统 open，不触发整行补采。
+
+## 会话同步检查
+
+agent_tool 新增无参数的 sync_status，返回 day、added、active。按北京时间零点对应的 UTC 时间范围统计 jobs.collected_at，沿用平台和岗位标识唯一约束。查询失败不推断为零，聊天可继续。用户确认时复用 discovery 开启持续采集，保留当前会话。扩展协议和数据库结构不变。
 
 ## 首页分页
 

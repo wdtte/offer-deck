@@ -34,7 +34,8 @@ export const labels: Record<string, string> = {
   queued: "待投递",
   sending: "投递中",
   review: "待核实",
-  skipped: "已跳过",
+  cancelled: "已取消",
+  failed: "执行失败",
 };
 export const phase = (s: string) =>
   (
@@ -56,6 +57,8 @@ export type PlanRow = {
   company: string;
   salary: string;
   scheduled_date: string;
+  greeting?: string;
+  attach?: boolean;
   priority: number;
   status: string;
   item_id: number;
@@ -105,7 +108,11 @@ function Confirmation({ name, args, preview, resolve }: Proposal) {
           <AlertDialogTitle>
             {action} · {preview.changed} 个岗位
           </AlertDialogTitle>
-          <AlertDialogDescription>仅修改本机数据，不会发送消息</AlertDialogDescription>
+          <AlertDialogDescription>
+            {name === "create_apply_plan" ? "核对排期、招呼和简历截图。确认仅保存计划，执行需另行授权" :
+              name === "mark_jobs" && args.status === "candidate" ? "以下岗位尚未加入候选，确认后保存到当前会话" :
+              "仅修改本机数据，不会发送消息"}
+          </AlertDialogDescription>
         </AlertDialogHeader>
         <section className="max-h-[55vh] overflow-auto text-sm">
           <p>{args.reason || "撤销上一次" + labels[preview.action]}</p>
@@ -124,6 +131,11 @@ function Confirmation({ name, args, preview, resolve }: Proposal) {
             const e = args.items?.find((v: any) => v.id === r.id);
             return (
               <article key={r.id} className="border-b py-3">
+                {item && name === "create_apply_plan" && (
+                  <div className="whitespace-pre-wrap wrap-anywhere text-muted-foreground">
+                    {item.greeting || "平台默认招呼"} · {item.attach ? "附简历截图" : "无附件"}
+                  </div>
+                )}
                 {item && (
                   <strong>
                     {item.date} · #{item.priority} · {phase(item.status)}　
@@ -182,6 +194,9 @@ export function PlanTable({
             <small>
               {r.company} · {r.salary}
             </small>
+            <p className="whitespace-pre-wrap wrap-anywhere text-muted-foreground">
+              {r.greeting || "平台默认招呼"} · {r.attach ? "附简历截图" : "无附件"}
+            </p>
           </div>
           <Input
             className="w-36"

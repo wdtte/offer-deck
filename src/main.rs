@@ -2,6 +2,7 @@ mod agent;
 mod storage;
 mod plans;
 mod connector;
+mod batch;
 mod recruiter;
 mod settings;
 mod lookup;
@@ -9,6 +10,9 @@ mod inbox;
 mod logos;
 use std::sync::{Condvar, Mutex};
 static DETAIL_WAKE: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
+static GREETING_PROMPT: Mutex<Option<String>> = Mutex::new(None);
+static GENERATING: Mutex<()> = Mutex::new(());
+static RELOAD_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 use rusqlite::{params, Connection};
 use serde_json::{json, Value as V};
 use std::{
@@ -57,6 +61,15 @@ static DISCOVERY: std::sync::Mutex<Discovery> =
     Mutex::new(Discovery { until: None, last: None });
 
 fn run(app: &App, op: &str, p: V) -> ResultV {
+    if op == "set_greeting_prompt" {
+        let prompt = p["prompt"].as_str().ok_or("缺少模板")?.trim();
+        *GREETING_PROMPT.lock().unwrap() = Some(if prompt.is_empty() {
+            "根据我的简历，用自然、礼貌的语气向招聘者打招呼，突出一项具体经验，控制在 80 字内。".to_owned()
+        } else {
+            prompt.to_owned()
+        });
+        return Ok(json!(true));
+    }
     if op == "inbox_version" {return inbox::version(app);}
     if op == "discover_jobs" { return lookup::request(app,&p); }
     if op == "discover_done" { return lookup::finish(p); }
@@ -86,6 +99,8 @@ fn run(app: &App, op: &str, p: V) -> ResultV {
     let exec = |sql: &str| db.execute(sql, [id]);
     let n=match op{
  "connector"=>return connector::snapshot(app,&db,s("action")),
+ "batch_authorize"=>{let result=batch::run(&db,op,&p)?; *DETAIL_WAKE.0.lock().unwrap()=true; DETAIL_WAKE.1.notify_one(); return Ok(result)},
+ "batch_preview"|"batch_pause"|"batch_skip"|"batch_reset_failed"|"batch_undo_skip"|"delivery_progress"|"claim_v3"=>return batch::run(&db,op,&p),
  "plan_rows"|"plan_save"|"plan_enqueue"=>return plans::run(&db,op,&p),
  "classification_rules"=>return agent::rules::load(&db),
  "save_classification_rules"=>return agent::rules::save(&db,&p),
@@ -95,7 +110,10 @@ fn run(app: &App, op: &str, p: V) -> ResultV {
  "configure"=>return settings::save(&db,&p),
  "pdf"=>return settings::pdf(s("data")),
  "session_list"=>{
-   let mut q=db.prepare("SELECT id,title FROM assistant_sessions ORDER BY updated DESC,rowid DESC")?;
+   let mut q=db.prepare("SELECT s.id,coalesce((
+     SELECT nullif(trim(json_extract(m.value,'$.content')),'') FROM json_each(s.history,'$.messages') m
+     WHERE json_extract(m.value,'$.role')='user' AND json_type(m.value,'$.content')='text'
+     ORDER BY m.key LIMIT 1),s.title) FROM assistant_sessions s ORDER BY s.updated DESC,s.rowid DESC")?;
    let rows=q.query_map([],|r|Ok(json!({"id":r.get::<_,String>(0)?,"title":r.get::<_,String>(1)?})))?;
    return Ok(V::Array(rows.collect::<rusqlite::Result<Vec<_>>>()?))
  },
@@ -143,7 +161,7 @@ fn run(app: &App, op: &str, p: V) -> ResultV {
  "inbox_page"|"inbox_ids"|"assistant_rows"|"explore_jobs"=>return inbox::query(&db,op,&p),
  "list"|"job_detail"=>{
  let mut q=db.prepare("SELECT json_object('id',id,'tags',(SELECT json_group_array(tag) FROM job_tags WHERE job_id=inbox.id),'unavailable',EXISTS(SELECT 1 FROM detail_requests WHERE job_id=inbox.id AND result='unavailable'),'title',title,'company',company,'salary',salary,'location',location,'experience',experience,'description',description,'url',url,'date',collected_at,'body',body,'browserSeen',first_seen,'resumeSeen',resume_seen,'appSent',case when status='sent' AND task IS NOT NULL then finished_at end,
- 'status',status,'contacted',contacted,'analysis',analysis,'task',task,'attachment',filename,'authorized',status='queued' AND authorized_until>unixepoch(),
+ 'status',status,'contacted',contacted,'exchanged',json(CASE WHEN EXISTS(SELECT 1 FROM job_exchanges WHERE job_id=inbox.id) THEN 'true' ELSE 'false' END),'analysis',analysis,'task',task,'attachment',filename,'authorized',status='queued' AND authorized_until>unixepoch(),
  'recruiterName',r.display_name,'recruiterRole',r.role,'activityLabel',coalesce(r.activity_label,'未知'),'observedAt',r.observed_at,'confirmed',confirmed_body,'result',result_detail,'ready',recruiter_key IS NOT NULL) FROM inbox LEFT JOIN recruiter_activity r ON r.job_id=inbox.id WHERE inbox.id=?1 OR ?1 IS NULL ORDER BY id DESC")?;
  let mut rows=vec![];
  for row in q.query_map([(op=="job_detail").then_some(id)],|r|r.get::<_,String>(0))?{rows.push(serde_json::from_str::<V>(&row?)?)}
@@ -188,7 +206,11 @@ fn run(app: &App, op: &str, p: V) -> ResultV {
    logos::register(&db,&company,f("logo"))?;
  }
  }
- let signal = if activity.is_empty() { j["contacted"].as_bool() } else { Some(true) };
+ let exchanged = j["exchanged"] == true;
+ if exchanged {
+   db.execute("INSERT OR IGNORE INTO job_exchanges(job_id) SELECT id FROM jobs WHERE platform='boss' AND job_key=?",[key])?;
+ }
+ let signal = if activity.is_empty() && !exchanged { j["contacted"].as_bool() } else { Some(true) };
  if let Some(contact)=signal {
  db.execute("UPDATE jobs SET contacted=CASE WHEN contacted=1 THEN 1 ELSE ?1 END,
    first_seen=CASE WHEN ?1 THEN coalesce(first_seen,CURRENT_TIMESTAMP) ELSE first_seen END,
@@ -229,7 +251,20 @@ fn run(app: &App, op: &str, p: V) -> ResultV {
    if changed==1 {
      let (level,detail)=match s("result") {
        "read"=>("success","已读取岗位详情"),
-       "blocked"=>("error","补采受阻，已停止"),
+       "blocked"=>("error", match s("reason") {
+         "login"=>"补采暂停，请在专窗登录 BOSS",
+         "verify"=>"补采暂停，请在专窗检查验证或访问限制",
+         "redirect"=>"补采暂停，页面跳转或岗位与目标不符",
+         "timeout"=>"补采超时，12 秒内未读取到岗位详情",
+         "page"=>"补采专窗已变更或页面未响应",
+         "http"=>match p["http"].as_i64() {
+           Some(401)=>"补采暂停，需要登录（401）",
+           Some(403)=>"补采暂停，平台拒绝访问（403）",
+           Some(429)=>"补采暂停，平台限流（429），请稍后再试",
+           _=>"补采暂停，平台请求失败"
+         },
+         _=>"补采受阻，已停止"
+       }),
        _ if p["unavailable"]==true=>("warning","岗位不可访问"),
        _=>("warning","未读取到岗位详情")
      };
@@ -254,8 +289,6 @@ fn run(app: &App, op: &str, p: V) -> ResultV {
  },
  "confirm"=>return plans::enqueue(&db,id,s("body"),p["attach"]==true,None),
  "preview"=>return Ok(json!(db.query_row("SELECT image FROM delivery_queue WHERE id=?",[id],|r|r.get::<_,String>(0))?)),
- "authorize"=>db.execute("UPDATE delivery_queue SET authorized_until=unixepoch()+90
-   WHERE id=? AND id IN (SELECT id FROM eligible_queue) AND authorized_until<=unixepoch()", [id])?,
  "ignored_ids"=>{
    let mut q=db.prepare("SELECT id FROM inbox WHERE status='ignored' AND id IN (SELECT value FROM json_each(?))")?;
    let ids=q.query_map([p["ids"].to_string()],|r|r.get::<_,i64>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -307,6 +340,11 @@ fn run(app: &App, op: &str, p: V) -> ResultV {
  if !child.wait()?.success(){return Err("复制到系统剪贴板失败".into())}
  1
  },
+ "open_chat"=>{
+ let exchanged:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM job_exchanges WHERE job_id=?)",[id],|r|r.get(0))?;
+ if !exchanged {return Err("未发现该岗位的交换记录".into())}
+ Command::new("open").arg("https://www.zhipin.com/web/geek/chat").spawn()?;1
+ },
  "open"=>{
  let url=s("url");
  if !url.starts_with("https://www.zhipin.com/job_detail/"){return Err("只允许打开 BOSS 直聘岗位页面".into())}
@@ -315,19 +353,34 @@ fn run(app: &App, op: &str, p: V) -> ResultV {
  "claim"=>{
  let tx=db.unchecked_transaction()?;
  let task=db.query_row("UPDATE delivery_queue SET state='sending',claimed_at=CURRENT_TIMESTAMP,authorized_until=0
-     WHERE id=(SELECT min(id) FROM eligible_queue WHERE authorized_until>unixepoch()) RETURNING id",[],|r|r.get::<_,i64>(0));
+     WHERE id=(SELECT min(id) FROM eligible_queue WHERE authorized_until>unixepoch() AND id NOT IN (SELECT task FROM batch_tasks)) RETURNING id",[],|r|r.get::<_,i64>(0));
  let task=match task{Ok(t)=>t,Err(rusqlite::Error::QueryReturnedNoRows)=>return Ok(V::Null),Err(e)=>return Err(e.into())};
  let data=db.query_row("SELECT json_object('id',t.id,'url',j.url,'boss',t.recruiter_key,'body',t.confirmed_body,'title',j.title,'image',t.image) FROM delivery_queue t JOIN jobs j ON j.id=t.job_id WHERE t.id=?",[task],|r|r.get::<_,String>(0))?;
  tx.commit()?;return Ok(serde_json::from_str(&data)?)
  },
  "result"=>{
  let tx=db.unchecked_transaction()?;
- let changed=db.execute("UPDATE delivery_queue SET state=?,result_detail=?,finished_at=CURRENT_TIMESTAMP WHERE id=? AND state='sending' AND ? IN ('review','sent','skipped')",params![s("state"),s("detail"),id,s("state")])?;
+ let precheck_failed=batch::receipt(&tx,id,&p)?;
+ let archive=precheck_failed || s("state")=="skipped";
+ if archive {
+   let outcome=if precheck_failed { "failed" } else { "contacted" };
+   tx.execute("INSERT INTO delivery_outcomes(task,outcome) SELECT id,? FROM delivery_queue WHERE id=? AND state='sending'",params![outcome,id])?;
+ }
+ let state=if archive { "cancelled" } else { s("state") };
+ let changed=db.execute("UPDATE delivery_queue SET state=?,result_detail=?,finished_at=CURRENT_TIMESTAMP WHERE id=? AND state='sending' AND ? IN ('review','sent','skipped')",params![state,s("detail"),id,s("state")])?;
+ if changed==1 && archive {
+   tx.execute("UPDATE apply_plan_items SET status='removed' WHERE id=(SELECT item_id FROM delivery_queue WHERE id=?) AND status='pending'",[id])?;
+ }
  if changed==1 && matches!(s("state"),"sent"|"skipped"){
  db.execute("UPDATE jobs SET contacted=1 WHERE id=(SELECT job_id FROM delivery_queue WHERE id=?)",[id])?;
  }
  if changed==1 {
-   let (level,detail)=match s("state") {"sent"=>("success","已观察到本人消息"),"skipped"=>("warning","已沟通，跳过发送"),_=>("error","结果待核实")};
+   let (level,detail)=match state {
+     "sent"=>("success","已观察到本人消息"),
+     "cancelled" if precheck_failed=>("warning","发送前校验失败，未发送"),
+     "cancelled"=>("info","已沟通，无需发送"),
+     _=>("error","结果待核实")
+   };
    connector::log(&tx,level,"投递",detail)?;
  }
  tx.commit()?;
@@ -337,10 +390,6 @@ fn run(app: &App, op: &str, p: V) -> ResultV {
  };
     if n == 0 {
         return Err("状态已变化或岗位资料不完整，请刷新".into());
-    }
-    if op == "authorize" {
-        *DETAIL_WAKE.0.lock().unwrap() = true;
-        DETAIL_WAKE.1.notify_one();
     }
     Ok(json!(true))
 }
@@ -476,13 +525,53 @@ fn extension_request(app: &App, mut req: tiny_http::Request) {
         return;
     }
     let version = header("X-Applyst-Version");
+    if ok && req.method() == &tiny_http::Method::Post
+        && matches!(op.as_str(), "greeting_prompt" | "greeting")
+    {
+        let path = app.path.clone();
+        std::thread::spawn(move || {
+            let outcome = if op == "greeting_prompt" {
+                GREETING_PROMPT.lock().unwrap().as_ref()
+                    .map(|prompt| json!({"prompt":prompt}))
+                    .ok_or("App 正在加载模板，请稍后重新读取")
+            } else if let Ok(_guard) = GENERATING.try_lock() {
+                use std::io::Read;
+                let mut input = req.as_reader().take(32769);
+                match input.read_to_string(&mut body) {
+                    Ok(n) if n <= 32768 => {
+                        let p: V = serde_json::from_str(&body).unwrap_or_default();
+                        Connection::open(path).map_err(|_| "无法读取 App 配置")
+                            .and_then(|db| settings::greeting(&db, p["prompt"].as_str().unwrap_or("")))
+                    }
+                    _ => Err("无法读取提示词，请检查长度"),
+                }
+            } else {
+                Err("正在生成文案，请稍后重试")
+            };
+            let (code, data) = match outcome {
+                Ok(value) => (200, value),
+                Err(error) => (400, json!({"error":error})),
+            };
+            let _ = req.respond(tiny_http::Response::from_string(data.to_string()).with_status_code(code));
+        });
+        return;
+    }
     if ok
-        && (matches!(op.as_str(), "claim_v2" | "detail_wait" | "jobs")
+        && (matches!(op.as_str(), "claim_v3" | "claim_v2" | "detail_wait" | "jobs")
             || (matches!(op.as_str(), "ping" | "discovery") && version.is_some()))
     {
         connector::heartbeat(app, version);
     }
+    if ok && op == "reload_check" && req.method() == &tiny_http::Method::Post {
+        let guard = DETAIL_WAKE.0.lock().unwrap();
+        RELOAD_PENDING.store(true, std::sync::atomic::Ordering::Relaxed);
+        DETAIL_WAKE.1.notify_all();
+        drop(guard);
+        let _ = req.respond(tiny_http::Response::from_string("true"));
+        return;
+    }
     if ok && op == "detail_wait" {
+        let supports_reload = header("X-Applyst-Reload") == Some("1");
         // Leave the HTTP loop available for uploads and delivery results.
         std::thread::spawn(move || {
             let (mut ready, _) = DETAIL_WAKE
@@ -490,10 +579,15 @@ fn extension_request(app: &App, mut req: tiny_http::Request) {
                 .wait_timeout_while(
                     DETAIL_WAKE.0.lock().unwrap(),
                     Duration::from_secs(18),
-                    |v| !*v,
+                    |v| !*v && !RELOAD_PENDING.load(std::sync::atomic::Ordering::Relaxed),
                 )
                 .unwrap();
-            let signal = std::mem::take(&mut *ready);
+            // Leave any simultaneous work notification for the next wait.
+            let signal = if RELOAD_PENDING.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                if supports_reload { json!("reload") } else { json!(false) }
+            } else {
+                json!(std::mem::take(&mut *ready))
+            };
             drop(ready);
             let _ = req.respond(tiny_http::Response::from_string(signal.to_string()));
         });
@@ -505,7 +599,7 @@ fn extension_request(app: &App, mut req: tiny_http::Request) {
         && (discovery_post
             || matches!(
                 op.as_str(),
-                "scan" | "jobs" | "detail" | "detail_done" | "claim_v2" | "result" | "ping"
+                "scan" | "jobs" | "detail" | "detail_done" | "claim_v3" | "claim_v2" | "result" | "ping"
             ))
         && req.body_length().unwrap_or(0) < 4000000
         && req.as_reader().read_to_string(&mut body).is_ok()
@@ -568,6 +662,7 @@ fn workflow() {
     let sessions = call("session_list", V::Null);
     assert_eq!(sessions.as_array().unwrap().len(),2);
     assert_eq!(sessions[0]["id"],"one");
+    assert_eq!(sessions[0]["title"],"**岗位**");
     call("session_delete",json!({"session":"two"}));
     assert_eq!(call("session_read",json!({"session":"one"})),history);
     assert_eq!(call("session_list",V::Null).as_array().unwrap().len(),1);
@@ -619,8 +714,10 @@ fn workflow() {
     assert!(run(&app, "confirm", p.clone()).is_err());
     call("save", json!({"id":1,"body":"changed"}));
     assert_eq!(call("claim", V::Null), V::Null);
-    call("authorize", json!({"id":1}));
-    assert_eq!(call("claim", V::Null)["body"], "hello");
+    assert!(run(&app,"authorize", json!({"id":1})).is_err());
+    assert_eq!(call("claim_v3",V::Null),V::Null);
+    // Simulate a pre-upgrade task already claimed by a legacy extension.
+    Connection::open(&app.path).unwrap().execute("UPDATE delivery_queue SET state='sending' WHERE id=1",[]).unwrap();
     assert_eq!(call("claim", V::Null), V::Null);
     call("result", json!({"id":1,"state":"review"}));
     call("sent", p);
@@ -640,11 +737,20 @@ fn workflow() {
     call("prioritize_detail",batch.clone());
     call("detail",json!({"receipts":true}));
     call("detail_done",json!({"ticket":"test","result":"empty","unavailable":true}));
-    assert_eq!(call("detail_status",batch),"unavailable");
+    assert_eq!(call("detail_status",batch.clone()),"unavailable");
+    call("prioritize_detail",batch.clone());
+    call("detail",json!({"receipts":true}));
+    call("detail_done",json!({"ticket":"test","result":"blocked","reason":"http","http":429}));
+    assert_eq!(call("detail_status",batch),"blocked");
+    let log:String=Connection::open(&app.path).unwrap().query_row(
+        "SELECT detail FROM extension_log WHERE task='详情补采' ORDER BY id DESC LIMIT 1",
+        [], |r| r.get(0)).unwrap();
+    assert!(log.contains("429"));
     assert_eq!(
         call("detail", V::Null),
         V::Null
     );
+    assert!(run(&app,"open_chat",json!({"id":2})).is_err());
     let q = json!({"id":2,"body":"你好","attach":true});
     call("save", q.clone());
     assert!(run(&app, "confirm", q.clone()).is_err());
@@ -655,7 +761,7 @@ fn workflow() {
     db.execute("UPDATE preferences SET image='second'", [])
         .unwrap();
     assert_eq!(call("preview", q.clone()), "first");
-    call("authorize", q.clone());
+    assert!(run(&app,"authorize", q.clone()).is_err());
     call(
         "jobs",
         json!([{"key":"next","contacted":true},{"key":"unseen","contacted":true}]),
@@ -666,6 +772,13 @@ fn workflow() {
     assert_eq!(rows.as_array().unwrap().len(), 2);
     assert_eq!(rows[0]["title"], "开发");
     assert_eq!(rows[0]["status"], "contacted");
+    assert_eq!(call("job_detail",json!({"id":2}))["exchanged"],false);
+    call("jobs",json!([{"key":"next","exchanged":true,"contacted":true}]));
+    call("jobs",json!([{"key":"next","contacted":false}]));
+    let detail=call("job_detail",json!({"id":2}));
+    assert_eq!(detail["exchanged"],true);
+    assert_eq!(detail["contacted"],1);
+    assert!(detail["resumeSeen"].is_null());
     call("jobs",json!([{"key":"next","boss":"wrong","activity":"resume"}]));
     assert_eq!(call("list",V::Null)[0]["status"],"contacted");
     call("jobs",json!([{"key":"next","boss":"abc","activity":"resume"}]));

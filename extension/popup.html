@@ -1,9 +1,9 @@
 <!doctype html><meta charset="utf-8" /><style>
   body {
-    width: 270px;
+    width: 340px;
     padding: 12px;
     color: #17181b;
-    font: 14px -apple-system;
+    font: 14px/1.5 system-ui, sans-serif;
   }
   h2 {
     display: flex;
@@ -16,7 +16,9 @@
     height: 32px;
   }
   button,
+  textarea,
   input {
+    font: inherit;
     padding: 9px;
     border-radius: 6px;
     border: 1px solid #dfe1e5;
@@ -29,9 +31,16 @@
     color: white;
     cursor: pointer;
   }
-  p {
-    line-height: 1.6;
-  }
+  textarea { resize: vertical; display: block; }
+  textarea:focus, input:focus { outline: none; border-color: #2173d5; }
+  button:disabled { opacity: .5; cursor: default; }
+  label { font-weight: 600; }
+  .row { display: flex; align-items: center; justify-content: space-between; }
+  .row button { background: transparent; color: #235fa3; width: auto; padding: 4px; border: none; font-size: 13px; }
+  p, small { font-size: 12px; color: #60656f; }
+  #notice { color: #b23426; margin: 6px 0; }
+  #result { background: #f6f7f9; }
+  #pairing, #draft { margin-bottom: 12px; }
   details { border-top: 1px solid #dfe1e5; padding-top: 10px; }
   summary { cursor: pointer; font-weight: 600; }
   #log { max-height: 220px; overflow: auto; font-size: 12px; line-height: 1.6; }
@@ -39,11 +48,28 @@
   #log small { display: block; font-size: inherit; color: #60656f; }
 </style>
 <h2><img src="icons/icon-32.png" alt="" />Applyst</h2>
-<input type="password" placeholder="输入 Mac App 配对码" /><button>
+<div class="row">
+  <label for="prompt">打招呼提示词</label>
+  <button id="reset" disabled>恢复预设</button>
+</div>
+<textarea id="prompt" rows="4" maxlength="2000" disabled placeholder="正在读取 App 预设…"></textarea>
+<small>生成时将提示词和简历文字发给 App 配置的模型。</small>
+<button id="generate" disabled>生成打招呼文案</button>
+<p id="notice" role="alert"></p>
+<section id="draft" hidden>
+  <div class="row">
+    <label for="result">打招呼文案</label>
+    <button id="copy">复制</button>
+  </div>
+  <textarea id="result" rows="4" readonly></textarea>
+</section>
+<p id="status"></p>
+<details id="pairing">
+<summary>扩展配对</summary>
+<input type="password" placeholder="输入 Mac App 配对码" /><button id="connect">
   连接 Applyst
 </button>
-<p></p>
-<p>在桌面端点击「发现」采集岗位。仅执行 Applyst 中逐条授权的投递。请在 App 的「待投递」核对并发送。</p>
+</details>
 <details>
   <summary>补采日志</summary>
   <div id="log" tabindex="0"></div>

@@ -30,7 +30,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Choice, Confirm } from "./shared";
 import { call, refreshJobs } from "./desktop";
 import { phase } from "./agent-actions";
-import { Batch, salary } from "./job-drawer";
+import { Batch, JobLink, salary } from "./job-drawer";
 
 function pageNumbers(current: number, total: number) {
   if (total <= 7) return Array.from({ length: total }, (_, i) => i + 1);
@@ -83,7 +83,6 @@ const states = [
   "applied",
   "replied",
   "rejected",
-  "skipped",
   "ignored",
 ];
 const eligible = (r: Row) => r.status === "new" || r.status === "draft";
@@ -132,14 +131,12 @@ export function Jobs({
   onDiscoveryStart,
   active,
   inspect,
-  outbox,
 }: {
   discover: boolean;
   toggle: (running: boolean) => void;
   onDiscoveryStart: () => void;
   active: boolean;
   inspect: (id: number) => void;
-  outbox: number;
 }) {
   const [query, set] = useState(initial);
   const [page, display] = useState<Page>();
@@ -157,12 +154,7 @@ export function Jobs({
     set({ ...query, ...next, page: 1 });
     select(new Set());
   }
-  useEffect(() => {
-    if (outbox) {
-      set({ ...initial, folder: "queued" });
-      select(new Set());
-    }
-  }, [outbox]);
+
   useEffect(() => {
     if (!active) return;
     let minute = 0;
@@ -274,19 +266,7 @@ export function Jobs({
     {
       accessorKey: "title",
       header: "岗位名称",
-      cell: ({ row: { original: r } }) => (
-        <Button
-          variant="link"
-          className="max-w-60 px-0"
-          title={r.title}
-          onClick={(e) => {
-            e.stopPropagation();
-            void call("open", { url: r.url }).catch((error) => toast.error(String(error)));
-          }}
-        >
-          <span className="truncate">{r.title}</span>
-        </Button>
-      ),
+      cell: ({ row }) => <JobLink job={row.original} />,
     },
     {
       accessorKey: "company",
@@ -387,9 +367,7 @@ export function Jobs({
           {discover ? <Square data-icon="inline-start" /> : <Compass data-icon="inline-start" />}
           {discover ? "停止发现" : "发现推荐"}
         </Button>
-        <Button onClick={() => filter({ ...initial, folder: "queued" })}>
-          待投递{page ? " · " + (page.counts.queued || 0) : ""}
-        </Button>
+
       </header>
       <div className="flex flex-wrap items-center gap-2">
         <InputGroup className="min-w-44 flex-1">

@@ -6,8 +6,10 @@ pub(super) fn plan(db: &Connection, session: &str, a: &V) -> ResultV {
     FROM apply_plans WHERE session=?1 AND (?2='' OR id=?2) ORDER BY rowid DESC LIMIT 1",params![session,key],|r|r.get(0)).optional()?.ok_or("没有找到该计划，请先从候选创建计划")?;
     let mut info: V = serde_json::from_str(&info)?;
     info["rows"]=inbox::records(db.prepare("SELECT json_object('id',j.id,'title',j.title,'company',j.company,'salary',j.salary,'url',j.url,
-    'scheduled_date',a.scheduled_date,'priority',a.priority,'status',a.status,'item_id',a.id)
-    FROM apply_plan_items a JOIN jobs j ON j.id=a.job_id WHERE a.plan_id=? ORDER BY a.scheduled_date,a.priority,a.id")?,[field(&info,"plan_id")])?;
+    'scheduled_date',a.scheduled_date,'priority',a.priority,'status',a.status,'item_id',a.id,
+    'greeting',coalesce(a.greeting,(SELECT draft FROM assistant_jobs WHERE kind='pool' AND session=?2 AND job=j.id),j.body,''),
+    'attach',json(CASE WHEN (SELECT attach FROM plan_options WHERE item=a.id) THEN 'true' ELSE 'false' END))
+    FROM apply_plan_items a JOIN jobs j ON j.id=a.job_id WHERE a.plan_id=?1 ORDER BY a.scheduled_date,a.priority,a.id")?,[field(&info,"plan_id"),session])?;
     info["total"] = json!(info["rows"].as_array().unwrap().len());
     Ok(info)
 }
@@ -47,7 +49,7 @@ fn snapshot(db: &Connection, s: &str, ids: &[i64]) -> ResultV {
     'pool',(SELECT json_object('draft',draft) FROM assistant_jobs WHERE session=?1 AND kind='pool' AND job=j.id),
     'state',(SELECT json_object('status',status,'reason',reason,'note',note,'tags',tags) FROM job_state WHERE job_id=j.id),
     'enrichment',json_object('tech_tags',tech_tags,'summary',summary,'seniority',seniority),
-    'items',(SELECT json_group_array(json_patch(json_object('id',a.id,'plan',a.plan_id,'date',scheduled_date,'priority',priority,'status',a.status),json_object('greeting',a.greeting)) ORDER BY a.id)
+    'items',(SELECT json_group_array(json_patch(json_object('id',a.id,'plan',a.plan_id,'date',scheduled_date,'priority',priority,'status',a.status),json_object('greeting',a.greeting,'attach',(SELECT json(CASE WHEN attach THEN 'true' ELSE 'false' END) FROM plan_options WHERE item=a.id))) ORDER BY a.id)
        FROM apply_plan_items a JOIN apply_plans p ON p.id=a.plan_id WHERE p.session=?1 AND a.job_id=j.id))
     FROM scoped j JOIN (SELECT key,value FROM json_each(?2)) x ON x.value=j.id ORDER BY x.key",scope());
     inbox::records(db.prepare(&sql)?, params![s, json!(ids).to_string()])
@@ -121,6 +123,10 @@ fn restore(db: &Connection, s: &str, before: &V, after: &V) -> Result<()> {
                         field(item, "status"), item["greeting"].as_str()
                     ],
                 )?;
+                if let Some(attach) = item["attach"].as_bool() {
+                    db.execute("INSERT OR REPLACE INTO plan_options(item,attach) VALUES(?,?)",
+                        params![item["id"].as_i64(), attach])?;
+                }
             }
         }
     }
@@ -157,8 +163,8 @@ fn schedule(db: &Connection, s: &str, key: &str, a: &V, ids: &[i64]) -> Result<(
     date(db, end)?;
     let daily = a["daily"]
         .as_i64()
-        .filter(|n| (1..=100).contains(n))
-        .ok_or("每天安排 1 到 100 个岗位")?;
+        .filter(|n| (1..=150).contains(n))
+        .ok_or("每天安排 1 到 150 个岗位")?;
     let weekly = a["weekly"].as_i64().unwrap_or(7 * daily);
     if weekly < 1 || start > end {
         return Err("请核对每周数量与起止日期".into());
@@ -186,8 +192,8 @@ fn schedule(db: &Connection, s: &str, key: &str, a: &V, ids: &[i64]) -> Result<(
         "WITH ranked AS (SELECT j.id,row_number() OVER(ORDER BY {order})-1 n FROM jobs j
         JOIN json_each(?1) x ON x.value=j.id LEFT JOIN job_enrichment e ON j.id=e.job_id),
         dated AS (SELECT id,n,date(?2,printf('+%d days',7*(n/?3)+(n%?3)/?4)) d FROM ranked)
-        INSERT INTO apply_plan_items(plan_id,job_id,scheduled_date,priority)
-        SELECT ?5,id,d,n+1 FROM dated WHERE d<=?6 ORDER BY n"
+        INSERT INTO apply_plan_items(plan_id,job_id,scheduled_date,priority,greeting)
+        SELECT ?5,id,d,n+1,'' FROM dated WHERE d<=?6 ORDER BY n"
     );
     let count = db.execute(
         &sql,
@@ -202,6 +208,39 @@ fn schedule(db: &Connection, s: &str, key: &str, a: &V, ids: &[i64]) -> Result<(
     )?;
     if count != ids.len() {
         return Err(format!("当前时间窗口只能安排 {count} 条，请延长日期或缩小候选范围").into());
+    }
+    let attach = match a.get("attach") {
+        Some(value) => value.as_bool().ok_or("简历截图选项必须为布尔值")?,
+        None => false,
+    };
+    db.execute("INSERT INTO plan_options(item,attach) SELECT id,? FROM apply_plan_items WHERE plan_id=?",
+        params![attach, key])?;
+    if let Some(options) = a.get("options") {
+        let mut seen = std::collections::HashSet::new();
+        for option in options.as_array().ok_or("请提供逐岗位选项列表")? {
+            let job = option["job_id"].as_i64().ok_or("缺少岗位编号")?;
+            if !ids.contains(&job) || !seen.insert(job) {
+                return Err("招呼和附件只能设置本次计划中的岗位，且不能重复".into());
+            }
+            let greeting = if option["use_draft"] == true {
+                if option.get("greeting").is_some() {
+                    return Err("请在候选草稿和专属招呼中选择一种".into());
+                }
+                db.query_row("SELECT trim(draft) FROM assistant_jobs WHERE session=? AND kind='pool' AND job=? AND trim(draft)!=''",
+                    params![s,job], |r| r.get::<_,String>(0)).optional()?.ok_or("该候选没有可用的招呼草稿")?
+            } else {
+                field(option, "greeting").to_owned()
+            };
+            if greeting.chars().count() > 1000 {
+                return Err("打招呼用语过长".into());
+            }
+            db.execute("UPDATE apply_plan_items SET greeting=? WHERE plan_id=? AND job_id=?",
+                params![greeting,key,job])?;
+            if let Some(value) = option.get("attach") {
+                db.execute("UPDATE plan_options SET attach=? WHERE item=(SELECT id FROM apply_plan_items WHERE plan_id=? AND job_id=?)",
+                    params![value.as_bool().ok_or("简历截图选项必须为布尔值")?,key,job])?;
+            }
+        }
     }
     Ok(())
 }

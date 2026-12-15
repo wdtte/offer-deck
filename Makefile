@@ -16,7 +16,7 @@ test:
 	cargo test --locked
 
 reload: reload-app
-	node scripts/reload.cjs extension
+	node scripts/reload.cjs auto
 
 reload-app:
 	node scripts/reload.cjs app

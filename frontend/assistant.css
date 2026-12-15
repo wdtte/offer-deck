@@ -306,17 +306,22 @@ html, body, #root {
   pointer-events: none;
 }
 
-/* Keep the title at full width while the menu overlays its trailing edge. */
+/* Reserve the action width while reading a long title. */
 .session-row:is(:hover, :has(:focus-visible), :has([aria-expanded="true"])) {
   background: var(--sidebar-accent);
-  --session-mask: linear-gradient(to left, transparent 1.5rem, black 2.5rem);
+  --session-inset: 1.75rem;
 }
 
 .session-row .session-title {
   flex: 1;
   text-align: left;
-  -webkit-mask-image: var(--session-mask, none);
-  mask-image: var(--session-mask, none);
+  margin-right: var(--session-inset, 0);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .session-row:hover .session-title > span {
+    width: max-content;
+  }
 }
 
 .session-row:is(:hover, :has(:focus-visible), :has([aria-expanded="true"])) .session-actions {
@@ -330,7 +335,7 @@ html, body, #root {
     pointer-events: auto;
   }
   .session-row .session-title {
-    padding-right: 1.5rem;
+    margin-right: 1.75rem;
   }
 }
 

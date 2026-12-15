@@ -39,8 +39,14 @@ function record(jobs, upload = true) {
         if (k === "description" && item[k] && j[k].endsWith("…")) continue;
         item[k] = j[k].trim();
       }
-    if (typeof j.contacted === "boolean")
-      item.contacted = item.contacted || j.contacted;
+    // A relation-only update may have arrived before the first job insert.
+    if (j.exchanged === true || exchanges.has(j.key)) {
+      item.exchanged = true;
+      item.contacted = true;
+    }
+    const contact = observed.get(j.key);
+    if (typeof j.contacted === "boolean" || typeof contact === "boolean")
+      item.contacted = item.contacted === true || contact === true || j.contacted === true;
     if (Array.isArray(j.tags) && j.tags.length)
       item.tags = [...new Set([...(item.tags || []), ...j.tags])].slice(0,64);
     found.set(j.key, item);
@@ -49,10 +55,19 @@ function record(jobs, upload = true) {
   if (upload && changed.length) chrome.runtime.sendMessage({ jobs: changed });
 }
 const observed = new Map();
+const exchanges = new Set();
 function syncContacts(jobs) {
   const changes = new Map();
-  for (const {key, contacted} of jobs) {
+  for (const job of jobs) {
+    const {key} = job;
+    const contacted = job.exchanged === true || job.contacted;
     if (typeof key !== "string" || !/^[\w-]+$/.test(key) || typeof contacted !== "boolean") continue;
+    if (job.exchanged === true && !exchanges.has(key)) {
+      exchanges.add(key);
+      changes.set(key, {key, contacted:true, exchanged:true});
+      observed.set(key, true);
+      continue;
+    }
     if (observed.get(key) === true || observed.get(key) === contacted) continue;
     observed.set(key, contacted);
     changes.set(key, {key, contacted});
@@ -104,11 +119,70 @@ function salary(root) {
   const text = root.querySelector(".job-salary,.salary,.salary-text,.job-banner .badge")?.textContent.replace(/\s+/g, "");
   return text?.match(/面议|薪资保密|\d+(?:\.\d+)?[kK万千]?(?:[-~至]\d+(?:\.\d+)?)?(?:[kK万千元])(?:\/[天月年时周]|\/小时)?(?:[·•]\d+薪)?/)?.[0];
 }
+function exchangeSignal(root) {
+  const selector = ".job-chat-status,.chat-status,.exchange-status,.btn-startchat,.op-btn-chat," +
+    ":is(.job-banner,.job-primary,.job-detail-header,.job-boss-info,.job-boss,.job-op,.job-card-body,.job-card-footer) :is(a,button,span,.btn,.tag,.badge)";
+  for (const el of root.querySelectorAll(selector)) {
+    if (root.nodeType === 9 && el.closest(cardSelector)) continue;
+    if (!el.getClientRects?.().length || (el.checkVisibility && !el.checkVisibility({visibilityProperty:true}))) continue;
+    if (el.innerText?.replace(/\s+/g, "") === "有交换") return true;
+  }
+}
+function contactFields(root, id) {
+  return exchangeSignal(root) ? { contacted:true, exchanged:true } :
+    { contacted:id ? detailContact(root, id) : communication(root) };
+}
 function communication(root) {
-  const button = root.querySelector(".btn-startchat,.op-btn-chat,.btn-chat,.job-chat-btn,.chat-btn,.btn-container .btn");
-  const label = button?.textContent.replace(/\s+/g,"");
-  return /^(继续沟通|已沟通|继续聊天)$/.test(label) ? true :
-    label === "立即沟通" ? false : undefined;
+  const selector = ".btn-startchat,.op-btn-chat,.btn-chat,.job-chat-btn,.chat-btn,.btn-container .btn,.job-chat-status,.chat-status," +
+    ":is(.job-banner,.job-primary,.job-detail-header,.job-op,.job-btn-container) :is(a,button,.btn,[role=button])";
+  let status;
+  for (const button of root.querySelectorAll(selector)) {
+    if (root.nodeType === 9 && button.closest(cardSelector)) continue;
+    if (button.getClientRects && !button.getClientRects().length) continue;
+    if (button.checkVisibility && !button.checkVisibility({visibilityProperty:true})) continue;
+    const label = (button.innerText || button.textContent).replace(/[\s\u200b-\u200d\ufeff]+/g, "");
+    if (/^(继续沟通|已沟通|继续聊天|已聊过)$/.test(label)) return true;
+    if (label === "立即沟通") status = false;
+  }
+  return status;
+}
+// A detail-page chat popup may have no boss ID. Only use its delivery receipt
+// for the job in the URL, never to infer a resume delivery.
+function detailContact(doc, id) {
+  const button = communication(doc);
+  if (button === true || !id || doc.nodeType !== 9 || doc !== document) return button;
+  const dialogs = [...doc.querySelectorAll(
+    '.chat-dialog,.dialog-chat,.chat-pop,.chat-popup,.chat-container,.chat-box,.dialog-wrap,[role="dialog"],dialog'
+  )].filter(el => el.getClientRects().length && el.querySelector(
+    '#chat-input,.chat-input,textarea,[contenteditable="true"],[data-placeholder*="简短描述"]'
+  ));
+  const roots = dialogs.filter(el => !dialogs.some(other => el !== other && other.contains(el)));
+  if (roots.length !== 1) return button;
+  const chat = roots[0];
+  const job = chat.closest("[data-job-id]")?.dataset.jobId;
+  if (job && job !== id) return button;
+  for (const item of chat.querySelectorAll("[data-job-id]")) {
+    if (item.dataset.jobId && item.dataset.jobId !== id) return button;
+  }
+  for (const link of chat.querySelectorAll('a[href*="/job_detail/"]')) {
+    if (key(link.href) !== id) return button;
+  }
+  const boss = chat.closest("[data-boss-id],[data-bossid]")?.dataset;
+  const owner = doc.querySelector(".job-banner [data-boss-id],.job-banner [data-bossid],.job-boss-info [data-boss-id]")?.dataset;
+  const chatBoss = boss?.bossId || boss?.bossid;
+  const pageBoss = owner?.bossId || owner?.bossid;
+  if (chatBoss && pageBoss && chatBoss !== pageBoss) return button;
+  for (const row of chat.querySelectorAll(
+    '.item-myself,.message-item.mine,.message-item-right,.message-right,.chat-message.mine,.chat-item-right,.msg-right,[data-self="true"]'
+  )) {
+    const failed = '.sending,.failed,.send-fail,.send-error,.message-fail,[data-status="failed"],[data-status="sending"]';
+    if (!row.getClientRects().length || row.matches(failed) || row.querySelector(failed)) continue;
+    if (row.matches('[data-status="sent"],[data-status="read"]')) return true;
+    for (const receipt of row.querySelectorAll('.status,.read-status,.send-status,.message-status,.msg-status,.message-state,.read-state,.status-text')) {
+      if (receipt.getClientRects().length && /^(已发送|已读|对方已读)$/.test(receipt.innerText.trim())) return true;
+    }
+  }
+  return button;
 }
 const observedChats = new Map();
 function syncChat(root) {
@@ -123,8 +197,9 @@ function syncChat(root) {
   const messages = root.querySelectorAll(mine+",.item-friend,.message-item-left,.message-item.other");
   let signal;
   for (const node of messages) {
-    if (node.matches(".sending,.failed,.send-fail,[data-status='failed']") ||
+    if (node.matches(".sending,.failed,.send-fail,[data-status='failed'],[data-status='sending']") ||
         node.querySelector(".send-fail,.send-error,.sending,.message-fail")) continue;
+    if (key(location.pathname) && node.querySelector(".message-status,.send-status,.msg-status")?.innerText?.trim().match(/发送中|发送失败/)) continue;
     signal = "contact";
     if (node.matches(mine) && (node.matches('[data-message-type="resume"][data-status="sent"]') ||
         node.querySelector('.resume-card[data-status="sent"],.resume-card .send-success,.resume-card .read-status'))) {
@@ -147,13 +222,13 @@ function visibleContacts() {
   const contacts = [];
   for (const card of document.querySelectorAll(".job-card-wrapper,.job-card-wrap,.job-card-box,.job-card-container")) {
     const url = card.href || card.querySelector('a[href*="job_detail"]')?.href;
-    contacts.push({key:key(url), contacted:communication(card)});
+    contacts.push({key:key(url), ...contactFields(card)});
   }
   const panel = document.querySelector(".job-detail-container,.job-detail-box,.job-detail-wrap");
   const link = panel?.querySelector('.job-name[href*="job_detail"],.job-detail-header a[href*="job_detail"],h1 a[href*="job_detail"]');
-  const id = key(location.href);
-  if (id) contacts.push({key:id, contacted:communication(document.querySelector(".job-banner,.job-primary") || panel || document)});
-  else if (link) contacts.push({key:key(link.href), contacted:communication(panel)});
+  const id = key(location.pathname);
+  if (id) contacts.push({key:id, ...contactFields(document, id)});
+  else if (link) contacts.push({key:key(link.href), ...contactFields(panel)});
   syncContacts(contacts);
 }
 function advanceRecommendations(cards) {
@@ -264,7 +339,7 @@ function scanPage(once = false, ids) {
       key: cardKey(c),
       title: text(".job-name"),
       ...recruiterFields(c),
-      contacted: communication(c),
+      ...contactFields(c),
       salary: salary(c),
       company: text(".company-name,.boss-name .company,.brand-name,.company-info h3"),
       logo: companyLogo(c),
@@ -310,7 +385,7 @@ function detail(doc, url) {
       btn?.dataset.bossid ||
       btn?.dataset.bossId ||
       doc.querySelector(".job-boss-info [data-boss-id]")?.dataset.bossId,
-    contacted: communication(doc),
+    ...contactFields(doc, key(url)),
   };
 }
 function mergeDetailRecruiter(row, network) {
@@ -318,18 +393,28 @@ function mergeDetailRecruiter(row, network) {
   for (const item of network) {
     if (item.key !== row.key || (row.boss && item.boss && row.boss !== item.boss)) continue;
     if (row.recruiterName && item.recruiterName && row.recruiterName !== item.recruiterName) continue;
+    if (item.exchanged === true) {
+      row.exchanged = true;
+      row.contacted = true;
+    }
+    if (typeof item.contacted === "boolean" && row.contacted !== true)
+      row.contacted = item.contacted;
     for (const field of ["recruiterActivity", "recruiterName", "recruiterRole"]) {
       if (!row[field] && typeof item[field] === "string") row[field] = item[field].trim();
     }
   }
   return row;
 }
+function visiblePrompt(selector) {
+  return [...document.querySelectorAll(selector)].some(el =>
+    el.getClientRects().length && getComputedStyle(el).visibility === "visible");
+}
 chrome.runtime.onMessage.addListener((m, sender, reply) => {
   if (!m.scan && !m.renderedDetail) return;
   if (/安全验证|访问验证|验证码|访问受限|访问过于频繁/.test(document.title) ||
-      document.querySelector("iframe[src*='captcha'],.verify-wrap,.security-check"))
+      visiblePrompt("iframe[src*='captcha'],.verify-wrap,.security-check"))
     return reply({blocked:true, diagnostic:{reason:"verify"}});
-  if (/登录/.test(document.title) || document.querySelector(".login-dialog, .login-register-box"))
+  if (/登录/.test(document.title) || visiblePrompt(".login-dialog, .login-register-box"))
     return reply({blocked:true, diagnostic:{reason:"login"}});
   if (m.scan) {
     if (!/^\/web\/geek\/jobs?\/?$/.test(location.pathname))
@@ -349,6 +434,29 @@ chrome.runtime.onMessage.addListener((m, sender, reply) => {
     return reply({blocked:true, diagnostic:{reason:"redirect"}});
   reply(mergeDetailRecruiter(detail(document, location.href), [...pendingPage].reverse()));
 });
+if (key(location.pathname)) {
+  // A manual greeting may finish between polls, or after switching back to the app.
+  function checkDetail() {
+    const id = key(location.pathname);
+    if (!id || !chrome.runtime?.id || exchanges.has(id)) return;
+    syncContacts([{ key:id, ...contactFields(document, id) }]);
+  }
+  let scheduled = false;
+  const observer = new MutationObserver(() => {
+    if (scheduled || exchanges.has(key(location.pathname))) return;
+    scheduled = true;
+    setTimeout(() => {
+      scheduled = false;
+      checkDetail();
+    }, 60);
+  });
+  observer.observe(document, {
+    subtree:true, childList:true, characterData:true, attributes:true,
+    attributeFilter:["class","data-status","hidden"],
+  });
+  document.addEventListener("visibilitychange", checkDetail);
+  window.addEventListener("pagehide", checkDetail);
+}
 setInterval(() => {
   if (document.visibilityState === "visible" && chrome.runtime?.id)
     chrome.runtime.sendMessage({ op: "tick" }).catch(() => {});

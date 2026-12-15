@@ -24,6 +24,11 @@ CREATE TABLE IF NOT EXISTS detail_requests(
  ticket TEXT NOT NULL UNIQUE, result TEXT
 );
 
+CREATE TABLE IF NOT EXISTS job_exchanges(
+ job_id INTEGER PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
+ first_seen TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
 CREATE TABLE IF NOT EXISTS company_logos (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   company TEXT NOT NULL UNIQUE,
@@ -91,12 +96,20 @@ BEGIN
   SELECT RAISE(ABORT, 'Cancel and confirm a new delivery to change the message or recipient');
 END;
 
-CREATE TRIGGER IF NOT EXISTS delivery_transition
+-- Archive non-sending outcomes separately from active job status.
+CREATE TABLE IF NOT EXISTS delivery_outcomes(
+ task INTEGER PRIMARY KEY REFERENCES delivery_queue(id) ON DELETE CASCADE,
+ outcome TEXT NOT NULL CHECK(outcome IN ('failed','contacted'))
+);
+DROP TRIGGER IF EXISTS delivery_transition;
+CREATE TRIGGER delivery_transition
 BEFORE UPDATE OF state ON delivery_queue
 WHEN NOT (
   (OLD.state = 'queued' AND NEW.state IN ('sending','cancelled')) OR
   (OLD.state = 'sending' AND NEW.state IN ('sent','review','skipped')) OR
-  (OLD.state = 'review' AND NEW.state IN ('sent','cancelled','skipped'))
+  (OLD.state = 'review' AND NEW.state IN ('sent','cancelled','skipped')) OR
+  (OLD.state IN ('sending','skipped') AND NEW.state='cancelled'
+    AND EXISTS(SELECT 1 FROM delivery_outcomes WHERE task=OLD.id))
 )
 BEGIN
   SELECT RAISE(ABORT, 'Invalid delivery state transition');
@@ -131,13 +144,14 @@ FROM jobs j LEFT JOIN job_state s ON s.job_id=j.id
 LEFT JOIN delivery_queue t ON j.id=t.job_id AND t.account_key='local' AND t.state!='cancelled';
 
 -- Both authorization and claim recheck the recipient against current collection data.
-CREATE VIEW IF NOT EXISTS eligible_queue AS
+DROP VIEW IF EXISTS eligible_queue;
+CREATE VIEW eligible_queue AS
  SELECT q.id,q.authorized_until FROM delivery_queue q JOIN jobs j ON j.id=q.job_id
  WHERE q.account_key='local' AND q.state='queued' AND j.recruiter_key=q.recruiter_key
  AND j.title=q.title AND j.company=q.company AND j.platform='boss'
  AND j.contacted IS NOT 1 AND j.resume_seen IS NULL AND NOT j.ignored
  AND NOT EXISTS(SELECT 1 FROM job_state WHERE job_id=j.id AND status!='new')
- AND NOT EXISTS(SELECT 1 FROM delivery_queue WHERE state IN ('sending','review'));
+ AND NOT EXISTS(SELECT 1 FROM delivery_queue WHERE state='sending');
 
 CREATE TABLE IF NOT EXISTS extension_log(
  id INTEGER PRIMARY KEY, time INTEGER NOT NULL DEFAULT (CAST(unixepoch('subsec')*1000 AS INTEGER)),
@@ -292,3 +306,90 @@ CREATE TABLE IF NOT EXISTS agent_trace(
 );
 CREATE INDEX IF NOT EXISTS agent_trace_session ON agent_trace(session,turn,id);
 CREATE INDEX IF NOT EXISTS agent_trace_run ON agent_trace(run_id,step,id);
+
+-- A single local account owns all sessions. Retain attempts after manual reconciliation.
+CREATE TABLE IF NOT EXISTS delivery_days(
+ day TEXT PRIMARY KEY, paused INTEGER NOT NULL DEFAULT 0, exhausted INTEGER NOT NULL DEFAULT 0,
+ reason TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS plan_options(
+ item INTEGER PRIMARY KEY REFERENCES apply_plan_items(id) ON DELETE CASCADE,
+ attach INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS batch_tasks(
+ task INTEGER PRIMARY KEY REFERENCES delivery_queue(id), day TEXT NOT NULL,
+ use_default INTEGER NOT NULL, expires INTEGER NOT NULL, stages TEXT NOT NULL DEFAULT '',
+ attempted INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS batch_day ON batch_tasks(day,attempted);
+CREATE VIEW IF NOT EXISTS plan_budget AS
+ SELECT scheduled_date day,count(*) total FROM apply_plan_items
+ WHERE status!='removed' GROUP BY scheduled_date;
+CREATE TRIGGER IF NOT EXISTS limit_plan_insert AFTER INSERT ON apply_plan_items
+ WHEN NEW.status='pending' AND (SELECT total FROM plan_budget WHERE day=NEW.scheduled_date)>150
+ BEGIN SELECT RAISE(ABORT,'当日跨会话预算超过 150，请调整日期'); END;
+CREATE TRIGGER IF NOT EXISTS limit_plan_move AFTER UPDATE OF scheduled_date,status ON apply_plan_items
+ WHEN NEW.status='pending' AND (SELECT total FROM plan_budget WHERE day=NEW.scheduled_date)>150
+ BEGIN SELECT RAISE(ABORT,'当日跨会话预算超过 150，请调整日期'); END;
+CREATE TRIGGER IF NOT EXISTS revoke_item AFTER UPDATE OF greeting,scheduled_date,priority,status ON apply_plan_items
+ BEGIN UPDATE delivery_queue SET state='cancelled',authorized_until=0 WHERE state='queued' AND item_id=NEW.id; END;
+CREATE TRIGGER IF NOT EXISTS revoke_job AFTER UPDATE OF title,company,recruiter_key,url,body,description,salary,location,experience ON jobs
+ WHEN OLD.title IS NOT NEW.title OR OLD.company IS NOT NEW.company OR OLD.recruiter_key IS NOT NEW.recruiter_key
+ OR OLD.url IS NOT NEW.url OR OLD.body IS NOT NEW.body OR OLD.description IS NOT NEW.description
+ OR OLD.salary IS NOT NEW.salary OR OLD.location IS NOT NEW.location OR OLD.experience IS NOT NEW.experience
+ BEGIN UPDATE delivery_queue SET state='cancelled',authorized_until=0 WHERE state='queued' AND job_id=NEW.id AND id IN (SELECT task FROM batch_tasks); END;
+CREATE TRIGGER IF NOT EXISTS revoke_image AFTER UPDATE OF image,filename ON preferences
+ WHEN OLD.image IS NOT NEW.image OR OLD.filename IS NOT NEW.filename
+ BEGIN UPDATE delivery_queue SET state='cancelled',authorized_until=0 WHERE state='queued' AND image!='' AND id IN (SELECT task FROM batch_tasks); END;
+-- Candidate edits must not rewrite an already reviewed plan.
+DROP TRIGGER IF EXISTS revoke_draft;
+CREATE TRIGGER revoke_draft AFTER UPDATE OF draft ON assistant_jobs
+ WHEN NEW.kind='pool' AND NEW.draft IS NOT OLD.draft
+ BEGIN
+ UPDATE apply_plan_items SET greeting=coalesce(OLD.draft,(SELECT body FROM jobs WHERE id=NEW.job),'')
+ WHERE job_id=NEW.job AND status='pending' AND greeting IS NULL
+ AND plan_id IN (SELECT id FROM apply_plans WHERE session=NEW.session);
+ END;
+-- Retain only the most recent cancellation, never a delivery authorization.
+CREATE TABLE IF NOT EXISTS plan_return_undo(
+ slot INTEGER PRIMARY KEY CHECK(slot=1), token TEXT NOT NULL,
+ before_json TEXT NOT NULL CHECK(json_valid(before_json)),
+ after_json TEXT NOT NULL CHECK(json_valid(after_json))
+);
+CREATE TRIGGER IF NOT EXISTS forget_deleted_return AFTER DELETE ON apply_plan_items
+ WHEN EXISTS(SELECT 1 FROM plan_return_undo u, json_each(u.before_json) e
+             WHERE json_extract(e.value,'$.item')=OLD.id)
+ BEGIN DELETE FROM plan_return_undo; END;
+CREATE TABLE IF NOT EXISTS plan_skips(item INTEGER PRIMARY KEY REFERENCES apply_plan_items(id) ON DELETE CASCADE);
+
+-- Release old pre-click failures without touching contact history or retrying.
+INSERT OR IGNORE INTO delivery_outcomes(task,outcome)
+ SELECT q.id,CASE WHEN q.result_detail='已经沟通' THEN 'contacted' ELSE 'failed' END
+ FROM delivery_queue q JOIN batch_tasks b ON b.task=q.id
+ WHERE q.state='skipped' AND (q.result_detail='已经沟通' OR
+   (b.stages='会话 未执行 · 文字 未执行 · 附件 未执行' AND q.result_detail IN
+    ('岗位或沟通入口无法校验','招聘者标识缺失或不匹配','无法确认沟通按钮状态',
+     '岗位地址不匹配','岗位标题缺失或不匹配','存在多个可见沟通入口','未找到可见的立即沟通或继续沟通按钮',
+     '沟通按钮不可用','页面招聘者标识冲突','招聘者标识与授权不匹配','未找到招聘者标识')));
+UPDATE delivery_queue SET state='cancelled',authorized_until=0
+ WHERE state='skipped' AND id IN (SELECT task FROM delivery_outcomes);
+-- End outcome migration.
+
+CREATE TABLE IF NOT EXISTS delivery_resets(
+ task INTEGER PRIMARY KEY REFERENCES delivery_outcomes(task) ON DELETE CASCADE,
+ reset_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE VIEW IF NOT EXISTS resettable_failures AS
+ SELECT q.id task,q.job_id,q.item_id
+ FROM delivery_queue q JOIN delivery_outcomes o ON o.task=q.id
+ JOIN apply_plan_items i ON i.id=q.item_id AND i.job_id=q.job_id
+ JOIN inbox j ON j.id=q.job_id
+ WHERE o.outcome='failed' AND q.state='cancelled' AND i.status='removed'
+ AND j.status IN ('new','draft') AND j.contacted IS NOT 1 AND j.first_seen IS NULL
+ AND NOT EXISTS(SELECT 1 FROM job_exchanges WHERE job_id=j.id)
+ AND NOT EXISTS(SELECT 1 FROM delivery_resets WHERE task=q.id)
+ AND NOT EXISTS(SELECT 1 FROM delivery_queue later WHERE later.job_id=j.id AND later.id>q.id)
+ AND NOT EXISTS(SELECT 1 FROM apply_plan_items other WHERE other.job_id=j.id AND other.status!='removed');
+CREATE TRIGGER IF NOT EXISTS revoke_attachment AFTER UPDATE OF attach ON plan_options
+ WHEN OLD.attach IS NOT NEW.attach
+ BEGIN UPDATE delivery_queue SET state='cancelled',authorized_until=0 WHERE state='queued' AND item_id=NEW.item; END;

@@ -82,7 +82,6 @@ function App() {
   const [tab, go] = useState("chat");
   const [discover, toggle] = useState(false);
   const [job, inspect] = useState<number | null>(null);
-  const [outbox, showQueue] = useState(0);
   const { resolvedTheme, setTheme } = useTheme();
   const dark = resolvedTheme === "dark";
   return (
@@ -145,23 +144,19 @@ function App() {
           <Assistant
             open={tab === "chat"}
             inspect={inspect}
-            outbox={() => {
-              showQueue((n) => n + 1);
-              go("jobs");
-            }}
+            outbox={() => go("plans")}
           />
         </TabsContent>
         <TabsContent value="jobs" forceMount className="min-w-0 data-[state=inactive]:hidden">
           <Jobs
             active={tab === "jobs"}
-            outbox={outbox}
             inspect={inspect}
             discover={discover}
             toggle={toggle}
             onDiscoveryStart={() => go("connector")}
           />
         </TabsContent>
-        <TabsContent value="plans" className="min-w-0 overflow-y-auto">
+        <TabsContent value="plans" className="min-h-0 min-w-0 overflow-hidden">
           <Plans inspect={inspect} />
         </TabsContent>
         <TabsContent value="resume" forceMount className="min-w-0 overflow-y-auto data-[state=inactive]:hidden">
@@ -181,6 +176,13 @@ function App() {
     </TooltipProvider>
   );
 }
+// Let custom context menus run first and preserve native text editing.
+document.addEventListener("contextmenu", (event) => {
+  const target = event.target;
+  if (target instanceof HTMLElement && (target.isContentEditable || target.closest("input, textarea"))) return;
+  event.preventDefault();
+});
+
 createRoot(document.getElementById("root")!).render(
   <ThemeProvider attribute="class" defaultTheme="dark">
     <App />

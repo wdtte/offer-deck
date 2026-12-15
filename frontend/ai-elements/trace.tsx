@@ -19,7 +19,10 @@ import { Reasoning, ReasoningContent, ReasoningTrigger } from "./reasoning";
 
 export type Invocation = {
   name: string;
-  input: unknown;
+  kind?: "tool" | "model";
+  step?: number;
+  httpStatus?: number;
+  input?: unknown;
   callId?: string;
   status?: string;
   durationMs?: number;
@@ -81,6 +84,7 @@ export function Trace({
   const statusIcon = active ? LoaderCircle : errors || interrupted ? CircleAlert : cancelled ? CircleSlash : undefined;
   const steps = calls.map((call, index) => {
     const { name, input, output, error, status, cached, durationMs } = call;
+    const model = call.kind === "model";
     const isFailed = failed(call);
     const Icon = isFailed
       ? CircleAlert
@@ -126,10 +130,12 @@ export function Trace({
         status={isFailed ? "error" : running(call) ? "running" : undefined}
         className="flex-wrap"
       >
-        <TraceTitle>{name}</TraceTitle>
+        <TraceTitle className="min-w-0 wrap-anywhere">
+          {model ? "模型 API" + (call.httpStatus ? " · HTTP " + call.httpStatus : " · 失败") : name}
+        </TraceTitle>
         <TraceDescription className="min-w-0 shrink wrap-anywhere">
           {cached ? "缓存 · " : ""}
-          {summary}
+          {model ? name + (call.step ? " · 第 " + call.step + " 次请求" : "") : summary}
           {durationMs != null ? " · " + durationMs + " ms" : ""}
         </TraceDescription>
       </TraceLine>
@@ -146,7 +152,7 @@ export function Trace({
             <TraceCollapsibleContent>
               <CodeBlock size="sm">
                 <CodeBlockContent wrap className="max-h-64">
-                  {"参数\n" +
+                  {model ? error || "模型服务未返回错误详情" : "参数\n" +
                     JSON.stringify(input, null, 2) +
                     (error
                       ? "\n错误\n" + error

@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { Ellipsis, Pencil, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -34,19 +34,45 @@ export function SessionRow({ session, active, disabled, onSelect, onRename, onDe
   const [draft, edit] = useState("");
   const [error, warn] = useState("");
   const { title } = session;
+  const viewport = useRef<HTMLSpanElement>(null);
+  function stopScroll() {
+    const text = viewport.current?.firstElementChild;
+    text?.getAnimations().forEach((animation) => animation.cancel());
+  }
+  function scrollTitle() {
+    stopScroll();
+    const frame = viewport.current;
+    const text = frame?.firstElementChild;
+    if (!text || window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    const distance = text.scrollWidth - frame.clientWidth;
+    if (distance <= 0) return;
+    const duration = distance / 0.045 + 1800;
+    const end = "translateX(-" + distance + "px)";
+    text.animate([
+      { transform: "translateX(0)", offset: 0 },
+      { transform: "translateX(0)", offset: 650 / duration },
+      { transform: end, offset: 1 - 1150 / duration },
+      { transform: end, offset: 1 },
+    ], { duration, iterations: Infinity });
+  }
   const close = () => setAction(null);
   return (
-    <div className="session-row relative flex min-w-0 items-center rounded-xl [contain:inline-size]">
+    <div
+      className="session-row relative flex min-w-0 items-center rounded-xl [contain:inline-size]"
+      onMouseEnter={scrollTitle}
+      onMouseLeave={stopScroll}
+    >
       <Button
         variant={active ? "secondary" : "ghost"}
         size="lg"
         className="min-w-0 flex-1 justify-start rounded-xl px-3 font-normal"
         aria-current={active ? "page" : undefined}
         disabled={disabled}
-        title={title}
         onClick={onSelect}
       >
-        <span className="session-title truncate">{title}</span>
+        <span ref={viewport} className="session-title min-w-0 overflow-hidden">
+          <span className="block truncate">{title}</span>
+        </span>
       </Button>
       <DropdownMenu>
         <DropdownMenuTrigger asChild>

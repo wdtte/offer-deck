@@ -84,6 +84,30 @@ fn search_and_scope() {
         2
     );
 }
+
+#[test]
+fn sync_status_only_counts_new_local_jobs_today() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = crate::App {
+        path: crate::storage::initialize(dir.path()).unwrap(),
+        key: String::new(),
+    };
+    let call = |op, args| crate::run(&app, op, args).unwrap();
+    let status = || call("agent_tool", json!({"session":"test","name":"sync_status","args":{}}));
+    assert_eq!(status()["added"], 0);
+    let jobs = json!([{"key":"a","title":"A"},{"key":"a","title":"A"},{"key":"b","title":"B"}]);
+    call("jobs", jobs.clone());
+    call("jobs", jobs.clone());
+    assert_eq!(status()["added"], 2);
+    let db = Connection::open(&app.path).unwrap();
+    db.execute("UPDATE jobs SET collected_at=datetime(date('now','+8 hours'),'-8 hours','-1 second') WHERE job_key='a'",[]).unwrap();
+    db.execute("UPDATE jobs SET collected_at=datetime(date('now','+8 hours'),'-8 hours') WHERE job_key='b'",[]).unwrap();
+    call("jobs", jobs);
+    let info = status();
+    assert_eq!(info["added"], 1);
+    assert!(info["active"].is_boolean());
+    assert_eq!(info["day"].as_str().unwrap().len(), 10);
+}
 #[test]
 fn writes_and_undo() {
     let f = Fixture::new();
@@ -155,32 +179,20 @@ fn plans() {
     assert_eq!(f.read("context", json!({}))["counts"]["candidate"], 2);
 }
 #[test]
-fn readonly() {
+fn experience_and_title_filters() {
     let f = Fixture::new();
-    assert_eq!(
-        f.read(
-            "run_readonly_sql",
-            json!({"sql":"SELECT count(*) FROM jobs"})
-        )["items"][0][0],
-        3
-    );
-    for sql in [
-        "SELECT * FROM model_keys",
-        "SELECT recruiter_key FROM jobs",
-        "SELECT body FROM jobs",
-        "SELECT analysis FROM jobs",
-        "SELECT * FROM delivery_queue",
-        "SELECT * FROM preferences",
-        "SELECT * FROM sqlite_master",
-        "SELECT randomblob(1000000)",
-        "DELETE FROM jobs",
-        "SELECT 1; DROP TABLE jobs",
-    ] {
-        assert!(
-            readonly::query(&f.db, &json!({"sql":sql})).is_err(),
-            "{sql}"
-        );
-    }
+    assert!(run(&f.db,&json!({"session":"a","name":"run_readonly_sql","args":{"sql":"SELECT 1"}})).is_err());
+    f.db.execute_batch("UPDATE jobs SET experience='1 - 3 年',description='高级项目' WHERE id=1;
+        UPDATE jobs SET experience='经验不限' WHERE id=2;
+        UPDATE jobs SET experience='3-5年' WHERE id=3;").unwrap();
+    let filters = json!({"experiences":["1年以内","1-3年","经验不限"],"exclude_titles":["高级","资深"]});
+    let hits = f.read("search_jobs",json!({"filters":filters}));
+    assert_eq!(hits["total"],2);
+    f.db.execute_batch("UPDATE jobs SET title='高级开发' WHERE id=1;
+        UPDATE jobs SET title='资深工程师' WHERE id=2;
+        UPDATE jobs SET experience='1年以内' WHERE id=3;").unwrap();
+    assert_eq!(f.read("search_jobs",json!({"filters":filters}))["total"],1);
+    assert_eq!(f.read("aggregate_jobs",json!({"filters":filters,"group_by":"experience"}))["total"],1);
 }
 
 // Run only against a disposable SQLite backup. Do not log user data.

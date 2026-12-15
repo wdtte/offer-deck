@@ -32,7 +32,7 @@ import {
 import { CodeBlock, CodeBlockContent } from "@/components/ui/code-block";
 import { Confirm, Choice } from "./shared";
 import { ModelPreferences } from "./preferences";
-import { call as rulesCall } from "./desktop";
+import { call as rulesCall, native } from "./desktop";
 import { CodeMirrorEditor } from "./codemirror-editor";
 import { emptyRules, exampleRules, formatRules, parseRules, type Rule } from "./rule-json";
 
@@ -52,6 +52,12 @@ export function readPrompt() {
 }
 
 export function AgentSettings({ count }: { count: number }) {
+  React.useEffect(() => {
+    if (native) {
+      rulesCall("set_greeting_prompt", { prompt: localStorage.planTemplate || "" })
+        .catch(() => console.warn("扩展招呼模板同步失败"));
+    }
+  }, []);
   const [visible, show] = React.useState(false);
   const [discard, ask] = React.useState(false);
   const [config, update] = React.useState<any>(null);
@@ -62,6 +68,8 @@ export function AgentSettings({ count }: { count: number }) {
     update(null);
     mark(false);
   }
+  const [order, sort] = React.useState("");
+  const [template, changeTemplate] = React.useState("");
   const [saved, setSaved] = React.useState("");
   const [draft, edit] = React.useState("");
   const [preferences, setPreferences] = React.useState("");
@@ -80,13 +88,15 @@ export function AgentSettings({ count }: { count: number }) {
       " 行 · " +
       parsed.error.message
     : "";
-  const dirty = modified || draft !== saved || original !== preferences || changedRules;
+  const dirty = order !== (localStorage.planOrder || "") || template !== (localStorage.planTemplate || "") || modified || draft !== saved || original !== preferences || changedRules;
   async function open() {
     setTab("prompt");
     setLoading(true);
     show(true);
     try {
       const value = readPrompt();
+      sort(localStorage.planOrder || "");
+      changeTemplate(localStorage.planTemplate || "");
       const prefs = localStorage.getItem(preferenceKey) || "";
       setPreferences(prefs);
       setOriginal(prefs);
@@ -127,6 +137,9 @@ export function AgentSettings({ count }: { count: number }) {
         await rulesCall("save_classification_rules", { rules: parsed.rules });
         baseline(rules);
       }
+      if (native) await rulesCall("set_greeting_prompt", { prompt: template.trim() });
+      localStorage.planOrder = order.trim();
+      localStorage.planTemplate = template.trim();
       localStorage.setItem(preferenceKey, preferences.trim());
       setOriginal(preferences.trim());
       if (value === defaultPrompt) localStorage.removeItem(key);
@@ -322,6 +335,16 @@ export function AgentSettings({ count }: { count: number }) {
                       <AccordionTrigger>{name}</AccordionTrigger>
                       <AccordionContent className="flex flex-col gap-2">
                         <p>{def.description}</p>
+                        {name === "create_apply_plan" && <Field>
+                          <FieldLabel htmlFor="plan-order">岗位排序规则</FieldLabel>
+                          <Textarea id="plan-order" value={order} onChange={e=>sort(e.target.value)} maxLength={2000}
+                            placeholder="优先北京的 Java 后端岗位，同等匹配时按招聘者活跃度排序" />
+                        </Field>}
+                        {name === "application_plan" && <Field>
+                          <FieldLabel htmlFor="plan-template">专属招呼模板</FieldLabel>
+                          <Textarea id="plan-template" value={template} onChange={e=>changeTemplate(e.target.value)} maxLength={2000}
+                            placeholder="先称呼招聘者，再结合岗位写一段相关项目经验，控制在 80 字内" />
+                        </Field>}
                         <p>返回 · {def.output}</p>
                         <CodeBlock>
                           <CodeBlockContent wrap>

@@ -210,6 +210,7 @@ fn loopback_handshake() {
                 ureq::post(&format!("http://{}/{path}", server.server_addr()))
                     .set("X-Token", auth)
                     .set("X-Applyst-Version", "0.3.0")
+                    .set("X-Applyst-Reload", "1")
                     .timeout(Duration::from_secs(5))
                     .send_json(body)
             });
@@ -231,6 +232,9 @@ fn loopback_handshake() {
     assert_eq!(test("pair", token, json!({})), "forbidden");
     assert!(!LINK.lock().unwrap().connected());
     assert_eq!(test("ping", &app.key, json!({})), true);
+    assert_eq!(test("reload_check", "invalid", json!({})), "forbidden");
+    assert_eq!(test("reload_check", &app.key, json!({})), true);
+    assert_eq!(test("detail_wait", &app.key, json!({})), "reload");
     assert_eq!(
         test("jobs", &app.key, json!([
             {"key":"x","title":"旧标题"},

@@ -3,7 +3,6 @@ use rusqlite::OptionalExtension;
 pub(crate) mod changes;
 pub(crate) mod trace;
 pub(crate) mod fts;
-mod readonly;
 pub(super) mod rules;
 #[cfg(test)]
 mod tests;
@@ -84,6 +83,9 @@ const HITS:&str=", hits AS (
  AND instr(lower(company),lower(coalesce(json_extract(?2,'$.company'),'')))
  AND instr(lower(coalesce(location,'')),lower(coalesce(json_extract(?2,'$.location'),'')))
  AND (NOT EXISTS(SELECT 1 FROM json_each(?2,'$.titles')) OR EXISTS(SELECT 1 FROM json_each(?2,'$.titles') WHERE instr(lower(title),lower(value))))
+ AND NOT EXISTS(SELECT 1 FROM json_each(?2,'$.exclude_titles') WHERE instr(lower(title),lower(value)))
+ AND (NOT EXISTS(SELECT 1 FROM json_each(?2,'$.experiences')) OR EXISTS(
+   SELECT 1 FROM json_each(?2,'$.experiences') WHERE replace(j.experience,' ','')=replace(value,' ','')))
  AND (NOT EXISTS(SELECT 1 FROM json_each(?2,'$.cities')) OR EXISTS(SELECT 1 FROM json_each(?2,'$.cities') WHERE instr(lower(location),lower(value))))
  AND NOT EXISTS(SELECT 1 FROM json_each(?2,'$.keywords') WHERE NOT instr(lower(concat_ws(' ',title,company,experience,description,location)),lower(value)))
  AND NOT EXISTS(SELECT 1 FROM json_each(?2,'$.exclude') WHERE instr(lower(concat_ws(' ',title,company,experience,description,location)),lower(value)))
@@ -266,11 +268,20 @@ pub(super) fn run(db: &Connection, p: &V) -> ResultV {
     let session = field(p, "session");
     let name = field(p, "name");
     let a = &p["args"];
-    if name == "run_readonly_sql" {
-        return readonly::query(db, a);
-    }
     let tx = db.unchecked_transaction()?;
     let out = match name {
+        "sync_status" => {
+            let (day, added): (String, i64) = tx.query_row(
+                "WITH clock AS (SELECT date('now','+8 hours') AS day)
+                 SELECT day, (SELECT count(*) FROM jobs
+                 WHERE collected_at >= datetime(day,'-8 hours')
+                 AND collected_at < datetime(day,'+1 day','-8 hours')) FROM clock",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            let active = crate::DISCOVERY.lock().unwrap().update(None, false);
+            json!({"day":day,"added":added,"active":active})
+        }
         "context" => {
             let stats:String=db.query_row(&format!("{} SELECT json_group_object(phase,n) FROM (SELECT phase,count(*) n FROM scoped GROUP BY phase)",scope()),[session],|r|r.get(0))?;
             let counts: V = serde_json::from_str(&stats)?;

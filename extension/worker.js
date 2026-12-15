@@ -4,7 +4,8 @@ async function api(op, data = {}, token) {
   const r = await fetch("http://127.0.0.1:17639/" + op, {
     method: "POST",
     headers: { "X-Token": token || (await store.get("token")).token,
-      "X-Applyst-Version": chrome.runtime.getManifest().version },
+      "X-Applyst-Version": chrome.runtime.getManifest().version,
+      ...(op === "detail_wait" ? {"X-Applyst-Reload":"1"} : {}) },
     redirect: "error",
     body: JSON.stringify(data),
     signal: AbortSignal.timeout(op === "detail_wait" ? 22000 : 7000),
@@ -146,6 +147,9 @@ function sameSearch(actual, expected) {
     (!b.has("city") || a.get("city") === b.get("city"));
 }
 const slots = {};
+chrome.tabs.onRemoved.addListener(id => {
+  if (slots.detail?.id === id && !slots.detail.denied) delete slots.detail;
+});
 const matchesPage = (url, expected) => expected === listUrl
   ? /^https:\/\/www\.zhipin\.com\/web\/geek\/jobs?\/?(?:[?#]|$)/.test(url)
   : url?.split(/[?#]/)[0] === expected;
@@ -197,7 +201,7 @@ async function rendered(kind, url) {
     return blocked("redirect");
   try {
     const slot = kind === "list" && slots.list || await navigate(kind,url);
-    let partial;
+    let partial, completeAt;
     for (let i=0;i<24;i++) {
       await sleep(500);
       if (slot.denied) return blocked("http",slot.denied);
@@ -221,8 +225,23 @@ async function rendered(kind, url) {
       }
       if (!list && item?.title) {
         if (!url.endsWith("/"+item.key+".html")) return blocked("redirect");
-        partial = {...item,diagnostic:{reason:"read",http:slot.http}};
-        if (item.description && item.experience && item.location && item.salary) return partial;
+        const complete = item.description && item.experience && item.location && item.salary;
+        if (complete && completeAt === undefined) completeAt = i;
+        // The chat controls can render after the description. Keep the complete JD.
+        const previous = partial;
+        if (complete || completeAt === undefined)
+          partial = {...item,diagnostic:{reason:"read",http:slot.http}};
+        if ((!previous?.boss || !item.boss || previous.boss === item.boss) &&
+            (!previous?.recruiterName || !item.recruiterName || previous.recruiterName === item.recruiterName)) {
+          partial.contacted = previous?.contacted === true || item.contacted === true
+            ? true : item.contacted ?? previous?.contacted;
+          if (item.exchanged === true || previous?.exchanged === true) {
+            partial.exchanged = true;
+            partial.contacted = true;
+          }
+          partial.recruiterActivity ||= item.recruiterActivity || previous?.recruiterActivity;
+        }
+        if (completeAt !== undefined && (partial.exchanged === true || i - completeAt >= 3)) return partial;
       }
     }
     return partial || blocked("timeout",slot.http);
@@ -272,7 +291,9 @@ async function listenDetails() {
           }
           await sleep(1000);
         } else {
-          if (await api("detail_wait")) poll();
+          const signal = await api("detail_wait");
+          if (signal === "reload") await checkReload();
+          else if (signal === true) poll();
         }
         continue;
       }
@@ -296,7 +317,8 @@ async function listenDetails() {
         if (task.ticket) {
           failure = "回执失败";
           await api("detail_done", {
-            ticket:task.ticket,unavailable:!!item.unavailable,result:item.blocked ? "blocked" : valid ? "read" : "empty"
+            ticket:task.ticket,unavailable:!!item.unavailable,result:item.blocked ? "blocked" : valid ? "read" : "empty",
+            reason:diagnostic.reason,http:diagnostic.http
           });
         }
         failure = "";
@@ -322,7 +344,7 @@ async function poll() {
   busy = true;
   try {
     if (!(await store.get("token")).token) return;
-    const job = await api("claim_v2");
+    const job = await api("claim_v3");
     if (!job) return;
     await store.set({ running: true, status: job.title });
     let result;
@@ -354,28 +376,81 @@ async function poll() {
 }
 async function deliver(job) {
   const wait = () => new Promise((r) => setTimeout(r, 500));
-  const review = (detail) => ({ state: "review", detail });
+  const stages = {conversation:"none",text:"none",attachment:"none"};
+  const expired = () => job.expires && Date.now() >= job.expires * 1000;
+  const quota = () => [...document.querySelectorAll('[role="alert"],[role="dialog"],.dialog-wrap,.toast,.tip-text,.dialog-content')]
+    .some(el => el.getClientRects().length && /(?:今日|今天|当日|每日|当天).{0,18}(?:沟通|打招呼|联系|次数|额度).{0,16}(?:上限|用完|耗尽|已满|不足)|(?:沟通|打招呼).{0,10}(?:额度|次数).{0,8}(?:用完|上限|耗尽)/.test(el.innerText || ""));
+  const review = (detail) => ({...stages, state:"review", detail});
+  // Older apps treat skipped as proof of prior contact. Fall back to review there.
+  const precheck = (detail) => ({...review(detail), precheckFailed:true});
+  const exhausted = () => ({...review("平台提示今日沟通额度已耗尽，请核实本次结果"), quota:true});
   const visible = (q) =>
     [...document.querySelectorAll(q)].filter((x) => x.getClientRects().length);
   const same = () =>
     location.href.split("?")[0] === job.url &&
     document
-      .querySelector(".job-banner h1,.job-primary h1")
+      .querySelector(".job-banner h1,.job-primary h1,.job-detail-header .job-name,.job-detail-header h1,.job-detail-box .job-name,h1.job-name")
       ?.textContent.trim() === job.title;
-  await wait();
-  const [button] = visible(".btn-startchat,.op-btn-chat");
-  if (!same() || !button) return review("岗位或沟通入口无法校验");
-  if (button.innerText.trim() === "继续沟通")
-    return { state: "skipped", detail: "已经沟通" };
-  const boss =
-    button.dataset.bossid ||
-    button.dataset.bossId ||
-    document.querySelector(".job-boss-info [data-boss-id]")?.dataset.bossId;
-  if (boss !== job.boss || button.innerText.trim() !== "立即沟通")
-    return review("无法确认招聘者或沟通状态");
+  const identity = "[data-boss-id],[data-bossid],[data-encrypt-boss-id]";
+  const owners = [".job-boss-info", ".job-banner", ".job-primary", ".job-detail-header", ".job-boss", ".job-op", ".job-btn-container"]
+    .flatMap(scope => identity.split(",").flatMap(attr => [scope + attr, scope + " " + attr])).join(",");
+  const entry = ".btn-startchat,.op-btn-chat,:is(.job-banner,.job-primary,.job-detail-header,.job-op,.job-btn-container) :is(a,button,.btn,[role=button],.btn-chat,.job-chat-btn,.chat-btn)";
+  const inDetail = el => !el.closest?.(".job-card-wrapper,.job-card-wrap,.job-card-box,.job-card-container") &&
+    (!el.checkVisibility || el.checkVisibility({visibilityProperty:true,opacityProperty:true}));
+  const label = el => (el.innerText || el.textContent || "").replace(/[\s\u200b-\u200d\ufeff]+/g, "");
+  let button, reason;
+  // Only retry observation. A click may immediately send the platform greeting.
+  for (let attempt = 0; attempt < 10; attempt++) {
+    await wait();
+    if (expired()) return review("已过北京时间执行日");
+    if (quota()) return exhausted();
+    if (location.href.split("?")[0] !== job.url) return precheck("岗位地址不匹配");
+    if (!same()) { reason = "岗位标题缺失或不匹配"; continue; }
+    // The detail page wraps its anchor in a second .btn with the same text.
+    const candidates = visible(entry).filter(el => inDetail(el) &&
+      !el.matches?.(".btn-startchat-wrap") &&
+      ["立即沟通","继续沟通","已沟通","继续聊天"].includes(label(el)));
+    if (candidates.length > 1) return precheck("存在多个可见沟通入口");
+    const target = candidates[0];
+    if (!target) { reason = "未找到可见的立即沟通或继续沟通按钮"; continue; }
+    if (target.matches?.(":disabled,[aria-disabled=true]")) { reason = "沟通按钮不可用"; continue; }
+    const ids = new Set();
+    // Read only the destination of the primary job action. Never follow it.
+    if (target.matches?.(".job-op .btn-container .btn-startchat-wrap > a.btn-startchat[redirect-url]")) {
+      let destination;
+      try { destination = new URL(target.getAttribute("redirect-url"), location.href); }
+      catch { return precheck("沟通入口地址无效"); }
+      const params = destination.searchParams;
+      if (destination.origin !== "https://www.zhipin.com" ||
+          params.getAll("jobId").length !== 1 || params.getAll("id").length !== 1 ||
+          !params.get("jobId") || !job.url.endsWith("/" + params.get("jobId") + ".html"))
+        return precheck("沟通入口与当前岗位不符");
+      if (params.get("id")) ids.add(params.get("id"));
+    }
+    const nodes = [target, target.closest?.(identity), target.parentElement?.closest(identity), ...visible(owners).filter(inDetail)];
+    for (const node of nodes) {
+      const data = node?.dataset;
+      for (const id of [data?.encryptBossId, data?.encryptbossid, data?.bossId, data?.bossid])
+        if (id?.trim()) ids.add(id.trim());
+    }
+    if (ids.size > 1) return precheck("页面招聘者标识冲突");
+    if (ids.size && !ids.has(job.boss)) return precheck("招聘者标识与授权不匹配");
+    if (label(target) !== "立即沟通")
+      return { ...stages,state: "skipped", detail: "已经沟通" };
+    if (!ids.size) { reason = "未找到招聘者标识"; continue; }
+    button = target;
+    break;
+  }
+  if (!button) return precheck(reason);
+  const mineSelector = ".item-myself,.message-item.mine,.message-item-right";
+  const previous = new Set(document.querySelectorAll(mineSelector));
+  const started = Date.now();
+  stages.conversation = "unknown";
+  stages.text = "unknown";
   button.click();
   for (let i = 0; i < 15; i++) {
     await wait();
+    if (quota()) return exhausted();
     const inputs = visible("#chat-input,.chat-input [contenteditable=true]");
     if (inputs.length !== 1) continue;
     const input = inputs[0],
@@ -386,39 +461,52 @@ async function deliver(job) {
       (root.dataset.bossId || root.dataset.bossid) !== job.boss
     )
       return review("聊天窗口身份未确认");
-    const mine = () => [
-      ...root.querySelectorAll(
-        ".item-myself,.message-item.mine,.message-item-right",
-      ),
-    ];
-    if (mine().length || input.innerText?.trim() || input.value)
-      return review("已有消息或草稿");
-    const send = root.querySelector(
-      ".submit-button,.send-message,.btn-send,.send-btn",
-    );
-    if (!send || !input.isContentEditable) return review("编辑器不可用");
-    input.focus();
-    document.execCommand("insertText", false, job.body);
-    await wait();
-    if (
-      input.innerText.trim() !== job.body ||
-      mine().length ||
-      !same() ||
-      !root.isConnected
-    )
-      return review("发送前检查失败");
-    send.click();
+    stages.conversation="ok";
+    const mine = () => [...root.querySelectorAll(mineSelector)];
+    const initial = new Set(mine());
+    const fresh = (el) => {
+      if (previous.has(el)) return false;
+      const raw = el.dataset?.timestamp || el.dataset?.time;
+      if (!raw) return !initial.has(el);
+      const at = Number(raw) * (raw.length === 10 ? 1000 : 1);
+      return Number.isFinite(at) && at >= started && at <= Date.now() + 1000;
+    };
+    if (!job.platformDefault) {
+      if (mine().length || input.innerText?.trim() || input.value)
+        return review("已有消息或草稿");
+      const send = root.querySelector(
+        ".submit-button,.send-message,.btn-send,.send-btn",
+      );
+      if (!send || !input.isContentEditable) return review("编辑器不可用");
+      input.focus();
+      document.execCommand("insertText", false, job.body);
+      await wait();
+      if (
+        input.innerText.trim() !== job.body ||
+        mine().length ||
+        !same() ||
+        !root.isConnected
+      )
+        return review("发送前检查失败");
+      if (quota()) return exhausted();
+      if (expired() || (root.dataset.bossId || root.dataset.bossid)!==job.boss) return review("发送条件已变化");
+      send.click();
+    }
     for (let n = 0; n < 10; n++) {
       await wait();
+      if (quota()) return exhausted();
+      if (!same() || !root.isConnected || (root.dataset.bossId || root.dataset.bossid)!==job.boss) return review("会话已变化");
       if (
         mine().some(
           (el) =>
-            el.innerText.trim() === job.body &&
-            !el.querySelector(".error,.failed"),
+            (job.platformDefault ? fresh(el) && !!el.innerText?.trim() : el.innerText.trim() === job.body) &&
+            !el.matches?.(".error,.failed,.sending") &&
+            !el.querySelector(".error,.failed,.sending"),
         )
       ) {
+        stages.text="ok";
         if (!job.image)
-          return { state: "sent", detail: "已检测到本人消息气泡" };
+          return { ...stages,state: "sent", detail: job.platformDefault ? "已观察到平台招呼消息" : "已检测到本人消息气泡" };
         const valid = () =>
           same() &&
           root.isConnected &&
@@ -441,17 +529,20 @@ async function deliver(job) {
             { type: "image/jpeg" },
           ),
         );
+        if (expired()) return review("文字已确认，附件已过期");
+        stages.attachment="unknown";
         files[0].files = dt.files;
         files[0].dispatchEvent(new Event("change", { bubbles: true }));
         for (let i = 0; i < 16; i++) {
           await wait();
+          if (quota()) return exhausted();
           if (!valid()) break;
           if (
             images().some(
               (img) => !before.has(img) && !img.closest(".error,.failed"),
             )
           )
-            return { state: "sent", detail: "已检测到文字和图片气泡" };
+            return { ...stages,attachment:"ok",state: "sent", detail: "已检测到文字和图片气泡" };
         }
         return review("文字已发，请核实图片是否发送成功，勿重复投递");
       }

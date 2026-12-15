@@ -7,7 +7,9 @@ const set = z.string().trim().min(1).max(64).describe("本会话 rs_…，result
 const filters = z.strictObject({
   titles: words.optional().describe("标题命中任一词"),
   keywords: words.optional().describe("标题、公司、经验、地点和 JD 合并后须包含全部关键词"),
-  exclude: words.optional().describe("排除任一命中项"),
+  exclude: words.optional().describe("全文排除，含公司和 JD。只限制标题时用 exclude_titles"),
+  exclude_titles: words.optional().describe("只排除标题包含任一指定词的岗位"),
+  experiences: words.optional().describe("经验档位任选其一，按原标签匹配。如 3 年内或不限传 1年以内、1-3年、经验不限。应届另用在校/应届"),
   company: z.string().max(80).optional(),
   location: z.string().max(80).optional(),
   cities: words.optional(),
@@ -28,7 +30,6 @@ const filters = z.strictObject({
         "contacted",
         "queued",
         "sending",
-        "skipped",
         "review",
       ]),
     )
@@ -37,7 +38,7 @@ const filters = z.strictObject({
 });
 const scope = { filters: filters.optional(), result_set_id: set.optional() };
 const target = z.union([
-  z.strictObject({ job_ids: z.array(id).min(1).max(100) }),
+  z.strictObject({ job_ids: z.array(id).min(1).max(150) }),
   z.strictObject({ result_set_id: set, except_ids: z.array(id).max(100).optional() }),
 ]);
 const change = {
@@ -50,7 +51,7 @@ export const definitions = {
       "使用用户在助手设置中保存的全局标题规则匹配岗位，返回命中结果集，不修改状态。无需传规则名。引用这批时传 result_set_id。",
     inputSchema: z.strictObject({
       ...scope,
-      limit: id.max(20).optional(),
+      limit: id.max(150).optional(),
     }),
     output: "检查数、排除数、命中总数、结果集编号和摘要",
   },
@@ -76,9 +77,14 @@ export const definitions = {
           "activity",
         ])
         .optional(),
-      limit: id.max(20).optional(),
+      limit: id.max(150).optional(),
     }),
-    output: "result_set_id、total、前 1–20 条摘要 items",
+    output: "result_set_id、total、前 1–150 条摘要 items",
+  },
+  sync_status: {
+    description: "只读查询北京时间今日首次入库的岗位数，已按平台和岗位标识与本地去重。不会启动同步。",
+    inputSchema: z.strictObject({}),
+    output: "day、added、active",
   },
   discover_jobs: {
     description: "仅在明确要求 BOSS 采集时读取一批并入库。推荐时两项传空，不传个人信息。忽略只查本地。",
@@ -86,9 +92,9 @@ export const definitions = {
     output: "已同步数、可申请数、来源、结果集",
   },
   refresh_recruiter_activity: {
-    description: "用户明确要求刷新招聘者活跃度时，通过 Chrome 扩展补采指定岗位。仅传岗位 ID，未更新时不得把历史记录当成最新状态。",
+    description: "用户明确要求刷新招聘者活跃度、沟通或交换状态时，通过 Chrome 扩展同时补采三项。仅传岗位 ID。contacted 为本地记录，null 表示未知。contactChanged 仅表示记录变化，未变化时不能断言已重新确认。",
     inputSchema: z.strictObject({ id }),
-    output: "岗位 ID、是否更新、活跃度及采集时间",
+    output: "岗位 ID、活跃度及采集时间、活跃度是否更新、沟通状态、是否有交换及是否变化",
   },
   get_job: {
     description: "判断单个岗位时读取详情，勿遍历全库。可一次读取至多 5 个，max_chars 限制每条 JD。",
@@ -133,12 +139,6 @@ export const definitions = {
       page: id.max(100000),
     }),
     output: "匹配数、页码、内容、还有下一页",
-  },
-  run_readonly_sql: {
-    description:
-      "仅在结构化工具无法回答时执行一条 SELECT。仅 jobs（不含 description、job_key、recruiter_key）、job_tags、job_enrichment。不能写入或替代详情。",
-    inputSchema: z.strictObject({ sql: z.string().max(1500) }),
-    output: "列名、最多 20 行",
   },
   show_results: {
     description:
@@ -193,11 +193,18 @@ export const definitions = {
   },
   create_apply_plan: {
     description:
-      "为已确认且未排期的候选生成投递计划，用户在界面审阅。默认全部候选。计划按日期排序，每个岗位仍需在计划页补齐打招呼用语并选择具体执行时间；自动发送尚未启用。先用 get_resume 参考简历。",
+      "为已确认且未排期的候选生成投递计划，用户在界面审阅。默认今天安排 30 个岗位，指定数量时严格遵循。每天最多 150 个，超限直接拒绝并提醒用户上限。计划按日期排序，按用户排序偏好提供有序 job_ids，只有用户在计划页确认当天整批才能执行。先用 get_resume 参考简历。按用户要求填入每个岗位的招呼和简历截图选项。无需专属文案时使用平台默认招呼，默认不附截图。",
     inputSchema: z.strictObject({
       target: target.optional(),
-      daily: id.max(100),
-      weekly: id.max(700).optional(),
+      attach: z.boolean().optional().describe("仅当用户要求全部附简历截图时为 true"),
+      options: z.array(z.strictObject({
+        job_id: id,
+        greeting: z.string().trim().max(1000).optional().describe("用户指定或要求生成的专属招呼，空白使用平台默认"),
+        attach: z.boolean().optional().describe("该岗位是否附简历截图，覆盖全局选项"),
+        use_draft: z.boolean().optional().describe("仅用户要求沿用该候选已保存的草稿时为 true"),
+      })).optional().describe("仅列出需单独设置的岗位，每个岗位最多一项"),
+      daily: id.max(150),
+      weekly: id.max(1050).optional(),
       start_date: date,
       end_date: date,
       rule: z.enum(["salary", "recent", "selection"]),
@@ -227,9 +234,14 @@ export const definitions = {
     inputSchema: z.strictObject({ dry_run: z.boolean() }),
     output: "原操作和影响数量",
   },
+  delivery_progress: {
+    description:"查询北京时间当日本地预算、暂停、平台额度提示、执行进度和失败原因，无授权能力。",
+    inputSchema:z.strictObject({}),
+    output:"当日进度及异常明细",
+  },
   application_plan: {
-    description: "仅在明确要求写文案时，为已确认候选补写空白文案。日程安排请用 create_apply_plan。",
-    inputSchema: z.strictObject({}),
+    description: "仅在明确要求写文案时，为已确认候选补写空白文案。指定部分岗位时必须传 job_ids。日程安排请用 create_apply_plan。",
+    inputSchema: z.strictObject({ job_ids: z.array(id).min(1).max(150).optional() }),
     output: "候选数、新生成、失败详情",
   },
 };

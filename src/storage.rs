@@ -64,7 +64,7 @@ fn recover(tx: &rusqlite::Transaction<'_>) -> Result<()> {
     agent::salary(tx, None)?;
     agent::fts::upgrade(tx)?;
     agent::trace::upgrade(tx)?;
-    tx.execute_batch("UPDATE delivery_queue SET authorized_until=0 WHERE authorized_until!=0;
+    tx.execute_batch("UPDATE delivery_queue SET authorized_until=0 WHERE authorized_until!=0 AND id NOT IN (SELECT task FROM batch_tasks);
         UPDATE delivery_queue SET state='review',result_detail='应用重启，请核实发送结果' WHERE state='sending';")?;
     Ok(())
 }
