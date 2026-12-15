@@ -138,12 +138,13 @@ async function copyMessage(text: string) {
   }
 }
 
-export function ChatMessage({ text, user, streaming, reaction, onReact }: ChatMessageProps) {
+export function ChatMessage({ text, user, streaming, reaction, onReact, plain = false }: ChatMessageProps & { plain?: boolean }) {
   const align = user ? "end" : "start";
   const waiting = streaming && !user && !text.trim();
   const content = (
     <BubbleContent className="rounded-3xl px-4 py-3">
-      <MessageResponse isAnimating={streaming}>{text}</MessageResponse>
+      {plain ? <p className="whitespace-pre-wrap wrap-anywhere">{text}</p> :
+        <MessageResponse isAnimating={streaming}>{text}</MessageResponse>}
     </BubbleContent>
   );
   return (
@@ -164,7 +165,7 @@ export function ChatMessage({ text, user, streaming, reaction, onReact }: ChatMe
                 <Circle key={dot} aria-hidden="true" className="size-2 fill-current" />
               ))}
             </BubbleContent>
-          ) : user ? (
+          ) : user && !plain ? (
             content
           ) : (
             <ContextMenu>
@@ -183,7 +184,7 @@ export function ChatMessage({ text, user, streaming, reaction, onReact }: ChatMe
               />
             </ContextMenu>
           )}
-          {!waiting && !user && reaction && (
+          {!waiting && (!user || plain) && reaction && (
             <BubbleReactions side="bottom" align="end">
               <Button
                 type="button"

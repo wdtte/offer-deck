@@ -3,7 +3,7 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use std::{collections::HashMap, io::Read, time::Duration};
 use url::Url;
 
-fn source(raw: &str) -> Option<Url> {
+pub(super) fn source(raw: &str) -> Option<Url> {
     if raw.is_empty() || raw.len() > 2048 {
         return None;
     }
@@ -67,9 +67,29 @@ fn mime(bytes: &[u8]) -> Option<&'static str> {
     }
 }
 
+pub fn register_avatar(db: &Connection, key: &str, boss: &str, raw: &str) -> rusqlite::Result<()> {
+    if let Some(url) = source(raw) {
+        db.execute("INSERT OR REPLACE INTO recruiter_avatars(recruiter_key,source)
+          SELECT recruiter_key,?3 FROM jobs WHERE platform='boss' AND job_key=?1 AND recruiter_key=?2
+          AND NOT EXISTS(SELECT 1 FROM recruiter_avatars WHERE recruiter_key=?2 AND source=?3)",
+          [key,boss,url.as_str()])?;
+    }
+    Ok(())
+}
+
 pub fn read(db: &Connection, id: i64) -> ResultV {
+    read_image(db, id, false)
+}
+pub fn avatar(db: &Connection, id: i64) -> ResultV {
+    read_image(db, id, true)
+}
+fn read_image(db: &Connection, id: i64, portrait: bool) -> ResultV {
     let (raw, cached): (String, Option<Vec<u8>>) = db.query_row(
-        "SELECT source,image FROM company_logos WHERE id=?",
+        if portrait {
+            "SELECT source,image FROM recruiter_avatars WHERE id=?"
+        } else {
+            "SELECT source,image FROM company_logos WHERE id=?"
+        },
         [id],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
@@ -92,7 +112,11 @@ pub fn read(db: &Connection, id: i64) -> ResultV {
             return Ok(V::Null);
         }
         db.execute(
-            "UPDATE company_logos SET image=? WHERE id=? AND source=?",
+            if portrait {
+                "UPDATE recruiter_avatars SET image=? WHERE id=? AND source=?"
+            } else {
+                "UPDATE company_logos SET image=? WHERE id=? AND source=?"
+            },
             rusqlite::params![bytes, id, raw],
         )?;
     }
@@ -134,4 +158,37 @@ fn company_cache() {
         2
     );
     assert!(source("https://img.bosszhipin.com.example.org/logo").is_none());
+}
+
+#[test]
+fn portraits_are_bound_to_the_recruiter() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(include_str!("../schema.sql")).unwrap();
+    db.execute_batch("INSERT INTO jobs(job_key,url,title,company,recruiter_key) VALUES('j','url','title','A','boss')").unwrap();
+    let url = "https://img.bosszhipin.com/a.jpg";
+    register_avatar(&db, "j", "wrong", url).unwrap();
+    register_avatar(&db, "j", "boss", "https://example.org/a.jpg").unwrap();
+    register_avatar(&db, "j", "boss", url).unwrap();
+    db.execute(
+        "UPDATE recruiter_avatars SET image=? WHERE id=1",
+        [include_bytes!("../extension/icons/icon-16.png").as_slice()],
+    )
+    .unwrap();
+    register_avatar(&db, "j", "boss", url).unwrap();
+    assert!(avatar(&db, 1)
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .starts_with("data:image/png;"));
+    register_avatar(&db, "j", "boss", "https://img.bosszhipin.com/b.jpg").unwrap();
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM recruiter_avatars WHERE image IS NULL AND id>1",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        1
+    );
+    assert!(avatar(&db, 1).is_err());
 }

@@ -185,40 +185,205 @@ function detailContact(doc, id) {
   return button;
 }
 const observedChats = new Map();
-function syncChat(root) {
-  const boss = root.dataset.bossId || root.dataset.bossid;
-  const ids = new Set([root.dataset.jobId, key(location.href),
-    ...Array.from(root.querySelectorAll('.chat-info a[href*="job_detail/"],.job-card a[href*="job_detail/"],.chat-header a[href*="job_detail/"]'), a=>key(a.href))
-  ].filter(Boolean));
-  if (!boss || ids.size !== 1) return;
-  const [id] = ids;
-  if (!/^[\w-]+$/.test(id)) return;
-  const mine = ".item-myself,.message-item.mine,.message-item-right";
-  const messages = root.querySelectorAll(mine+",.item-friend,.message-item-left,.message-item.other");
-  let signal;
-  for (const node of messages) {
-    if (node.matches(".sending,.failed,.send-fail,[data-status='failed'],[data-status='sending']") ||
-        node.querySelector(".send-fail,.send-error,.sending,.message-fail")) continue;
-    if (key(location.pathname) && node.querySelector(".message-status,.send-status,.msg-status")?.innerText?.trim().match(/发送中|发送失败/)) continue;
-    signal = "contact";
-    if (node.matches(mine) && (node.matches('[data-message-type="resume"][data-status="sent"]') ||
-        node.querySelector('.resume-card[data-status="sent"],.resume-card .send-success,.resume-card .read-status'))) {
-      signal = "resume";
-      break;
+function classifyReply(raw) {
+  const text = (raw || "").replace(/\s/g,"");
+  if (!text || /自动回复|系统消息|撤回|不是不|并非不|如果|假如|不方便|暂时不安排|无需发送/.test(text)) return "unknown";
+  const decline = /不太?合适|不太?匹配|不符合.{0,6}要求|暂不考虑|暂不推进|未通过|已招满|暂停招聘|岗位已关闭|不再招聘|不予考虑/.test(text);
+  const invite = /(?:发|传|提供|投递).{0,8}简历|方便.{0,8}(?:聊|沟通|电话|面试)|(?:安排|邀请|参加|预约).{0,6}面试|面试邀请|进一步沟通|什么时候.{0,6}到岗|期望薪资|加.{0,3}微信/.test(text);
+  if (decline && !/[?？]|是否/.test(text) && !invite) return "decline";
+  if (invite && !decline && !/不用|不要|无需|不能|没法|无法|不考虑|不安排|暂不|不再|未能/.test(text)) return "invite";
+  return "unknown";
+}
+function chatTime(node) {
+  const raw = node.dataset?.timestamp || node.dataset?.time || node.querySelector("time[datetime]")?.dateTime;
+  const ms = /^\d{10}$/.test(raw) ? Number(raw)*1000 : /^\d{13}$/.test(raw) ? Number(raw) :
+    /^\d{4}-\d\d-\d\d[T ]/.test(raw) ? Date.parse(raw) : 0;
+  return ms > 1e12 && ms <= Date.now()+5000 ? ms : 0;
+}
+function chatEvidence(root) {
+  const bosses=new Set(), jobs=new Set();
+  const add=(set,value)=>{if(value) set.add(value)};
+  const read=el=>{
+    const data=el.dataset || {};
+    add(bosses,data.encryptBossId || data.bossId || data.bossid);
+    add(jobs,data.encryptJobId || data.jobId || data.jobid);
+  };
+  read(root);
+  add(jobs,key(location.href));
+  for (const el of root.querySelectorAll('a[href*="/job_detail/"],[data-boss-id],[data-bossid],[data-encrypt-boss-id],[data-job-id],[data-jobid],[data-encrypt-job-id],a[href*="/web/geek/chat?"]')) {
+    read(el);
+    add(jobs,key(el.href));
+    if(el.href && el.href.includes("/web/geek/chat?")) {
+      const url=new URL(el.href,location.href);
+      if(url.origin!==location.origin) continue;
+      add(bosses,url.searchParams.get("encryptBossId") || url.searchParams.get("bossId"));
+      add(jobs,url.searchParams.get("encryptJobId") || url.searchParams.get("jobId"));
     }
   }
-  const identity = JSON.stringify([id,boss]);
-  if (!signal || observedChats.get(identity) === signal || observedChats.get(identity) === "resume") return;
-  observedChats.set(identity,signal);
-  chrome.runtime.sendMessage({jobs:[{key:id,boss,activity:signal}]});
+  if (jobs.size>1 || bosses.size>1) return null;
+  return {key:[...jobs][0],boss:[...bosses][0]};
+}
+function chatIdentity(root) {
+  const owner=chatEvidence(root);
+  if(owner?.boss && owner.key && /^[\w-]+$/.test(owner.key)) return owner;
+}
+function chatLabel(text) {
+  return (text||"").replace(/[\s\u200b]/g,"");
+}
+function namedFriend(row,target) {
+  if(!target.unique || !target.name || !target.company || !row.matches(".user-list-content li")) return false;
+  const label=row.querySelector(".friend-content .title-box .name-box");
+  if(!label || chatLabel(label.querySelector(".name-text")?.innerText)!==chatLabel(target.name)) return false;
+  const parts=[...label.querySelectorAll("span:not(.name-text)")].map(el=>chatLabel(el.innerText)).filter(Boolean);
+  return parts.includes(chatLabel(target.company));
+}
+function targetRows(rows,target) {
+  const possible=rows.filter(row=>{
+    const owner=chatEvidence(row);
+    return owner?.boss===target.boss && (!owner.key || owner.key===target.key);
+  });
+  const exact=possible.filter(row=>chatEvidence(row).key===target.key);
+  const candidates=exact.length ? exact : possible.length ? possible : rows.filter(row=>{
+    if(!target.unique) return false;
+    const owner=chatEvidence(row);
+    return owner && !owner.boss && (!owner.key || owner.key===target.key) && namedFriend(row,target);
+  });
+  return candidates.filter(row=>!candidates.some(child=>child!==row && row.contains(child)));
+}
+// Keep inline images in reading order, including emoji-only paragraphs.
+function bubbleText(content) {
+  if(!content?.cloneNode) return {text:content?.innerText?.trim()};
+  const copy=content.cloneNode(true);
+  const legacy=content.querySelector(".text-content")?.innerText?.trim() ?? content.innerText?.trim();
+  const icons=copy.querySelectorAll("img,[data-emoji],.emoji,.emoticon");
+  if(!icons.length) return {text:content.innerText?.trim()};
+  for(const icon of icons) {
+    if(icon.querySelector("img")) continue;
+    const name=(icon.alt || icon.title || icon.getAttribute("aria-label") ||
+      icon.dataset.emoji || icon.textContent || "").trim();
+    const label=/^(?:\[.*\]|.*\p{Extended_Pictographic}.*)$/u.test(name) ? name : "["+(name || "表情")+"]";
+    icon.replaceWith(label);
+  }
+  copy.querySelectorAll("br").forEach(br=>br.replaceWith("\n"));
+  return {text:copy.textContent.trim(),legacy};
+}
+function syncChat(root, list=false, batch=[], manual=false, verified) {
+  const owner=verified || chatIdentity(root);
+  if(!owner) return;
+  const {key:id,boss}=owner;
+  const mine = '.message-item.item-myself,.message-item.myself,.item-myself,.message-item.mine,.message-item-right,.item-right,[data-self="true"]';
+  const other = '.message-item.friend,.item-friend,.message-item-left,.message-item.other,.item-left,[data-self="false"]';
+  const nodes = list ? [root.querySelector(".last-message,.last-msg,.push-text,.msg-preview,[data-last-message]")].filter(Boolean)
+    : root.querySelectorAll(mine+","+other);
+  const chat = {};
+  const messages=[];
+  let activity, last, outgoing=false;
+  for (const node of nodes) {
+    if (node.matches(".sending,.failed,.send-fail,.error,.system,.notice,.auto-reply,[data-status='failed'],[data-status='sending']") || node.dataset?.messageType==="system" ||
+        node.querySelector(".send-fail,.send-error,.sending,.message-fail")) continue;
+    const receipt = node.querySelector(".message-status,.send-status,.msg-status,.read-status")?.innerText?.trim();
+    if (/发送中|发送失败/.test(receipt)) continue;
+    const self = node.matches(mine) || node.dataset?.sender==="me";
+    const peer = node.matches(other) || node.dataset?.sender==="boss";
+    if (list && self === peer) continue;
+    if (node.dataset?.jobId && node.dataset.jobId !== id) return;
+    if (node.dataset?.bossId && node.dataset.bossId !== boss) return;
+    activity ||= "contact";
+    if (self && (node.matches('[data-message-type="resume"][data-status="sent"]') ||
+        node.querySelector('.resume-card[data-status="sent"],.resume-card .send-success,.resume-card .read-status'))) activity="resume";
+    if (self === peer) continue;
+    // BOSS renders non-message recommendation cards as item-friend too.
+    const isRecord=!list && node.closest?.(".chat-record .im-list");
+    const bubble=isRecord ? node.querySelector(".message-content .text p .text-content") ||
+      node.querySelector(".message-content .text p img,.message-content .text p .emoji") : null;
+    if(isRecord && !bubble) continue;
+    const at = chatTime(node) || (list ? chatTime(root) : 0);
+    const side = self ? "me" : "boss";
+    if (!last && (root.dataset.historyComplete==="true" || node.dataset?.firstMessage==="true")) chat.first=side;
+    // List snippets can be truncated. Only store actual conversation bubbles.
+    if (!list && !node.querySelector(".resume-card,.image-message,.file-card,.system-message")) {
+      const content=bubble || node.querySelector(".text,.message-text,.text-content,.message-content,.text-message,.message-bubble .content");
+      const {text,legacy}=bubbleText(bubble?.closest?.("p") || content);
+      if (text) messages.push({
+        sender:side, at, text:Array.from(text).slice(0,2000).join(""),legacy,
+        key:(node.dataset?.messageId || node.dataset?.msgId || "").slice(0,128)
+      });
+    }
+    last=side;
+    chat.at=at;
+    if (self) {
+      outgoing=true;
+      chat.mine=at;
+      chat.read=receipt==="已读" || receipt==="对方已读" || node.dataset?.status==="read";
+      if (at && (!list || chatTime(node)) && (chat.read || receipt==="已发送" || node.dataset?.status==="sent") &&
+          !node.querySelector(".resume-card,.image-message") && (node.querySelector(".text,.message-text,.text-content")?.innerText || "").trim())
+        chat.receipt=at;
+    } else {
+      if (outgoing) chat.replied=true;
+      chat.peer=at;
+      const content=bubble || node.querySelector(".text,.message-text,.text-content,.message-content,.text-message,.message-bubble .content") || node;
+      chat.intent=classifyReply(content.innerText);
+    }
+  }
+  if (!activity) return;
+  const job={key:id,boss,activity};
+  if (last) job.chat={...chat,last};
+  if (last && messages.length) job.chat.messages=messages;
+  const identity=JSON.stringify([id,boss,list]);
+  const stamp=JSON.stringify(job);
+  if (!manual && observedChats.get(identity)===stamp) return;
+  observedChats.set(identity,stamp);
+  if (manual || list) batch.push(job);
+  else if (messages.length) {
+    for (let i=0;i<messages.length;i+=50) {
+      chrome.runtime.sendMessage({jobs:[{...job,chat:{...job.chat,messages:messages.slice(i,i+50)}}]});
+    }
+  } else chrome.runtime.sendMessage({jobs:[job]});
+}
+function openedFriend(rows,target) {
+  const selected=rows.filter(r=>r.matches(".user-list-content li") &&
+    (r.matches(".active,.selected,.cur,[aria-selected=true]") || r.querySelector(".friend-content.selected,.friend-content.active,.friend-content-warp.active")));
+  if(selected.length!==1 || !targetRows(rows,target).includes(selected[0])) return;
+  const panes=[...document.querySelectorAll(".chat-conversation,.chat-window,.chat-content,.dialog-chat,.chat-message-list,.chat-box,.chat-wrap,.chat-dialog")].filter(
+    e=>e.getClientRects().length && !e.querySelector(".user-list-content") && e.querySelector(".item-myself,.item-friend,.message-item,.item-left,.item-right"));
+  for(const root of panes) {
+    const owner=chatEvidence(root);
+    if(!owner || (owner.key && owner.key!==target.key) || (owner.boss && owner.boss!==target.boss)) continue;
+    const header=root.querySelector(".name-content .name-text");
+    if(header && target.name && chatLabel(header.innerText)!==chatLabel(target.name)) continue;
+    const title=root.querySelector(".chat-position-content .position-name") ||
+      root.querySelector(".job-name,.job-title,.chat-job-name,.job-card .name,.job-info .name");
+    if(owner.key===target.key || (target.unique && target.title && chatLabel(title?.innerText)===chatLabel(target.title))) return root;
+  }
+}
+function currentConversation() {
+  const visible = selector=>[...document.querySelectorAll(selector)].filter(e=>e.getClientRects().length);
+  const owner="[data-boss-id],[data-bossid],[data-encrypt-boss-id]";
+  const roots=new Set(visible("#chat-input,.chat-input [contenteditable=true],.chat-input[contenteditable=true],.chat-input textarea")
+    .map(e=>e.closest(owner)).filter(Boolean));
+  if (!roots.size && /^\/web\/geek\/chat\/?$/.test(location.pathname)) {
+    for (const el of visible(".chat-conversation,.chat-message-list,.message-list,.chat-record")) {
+      const root=el.closest(owner);
+      if(root) roots.add(root);
+    }
+  }
+  if(roots.size===1) return [...roots][0];
+  if(!roots.size && location.pathname.startsWith("/web/geek/chat")) {
+    const panes=visible(".chat-conversation,.chat-window,.chat-content,.dialog-chat,.chat-message-list")
+      .filter(el=>!el.querySelector(".user-list,.chat-list") && chatIdentity(el));
+    if(panes.length===1) return panes[0];
+  }
 }
 function visibleContacts() {
-  const chats = [...document.querySelectorAll("#chat-input,.chat-input [contenteditable=true]")]
-    .filter(input=>input.getClientRects().length);
-  if (chats.length === 1) {
-    const root = chats[0].closest("[data-boss-id],[data-bossid]");
-    if (root) syncChat(root);
+  if (/^\/web\/geek\/chat\/?$/.test(location.pathname)) {
+    const batch=[];
+    for (const row of document.querySelectorAll(".user-list li,.chat-list li,.user-item,.chat-item,[data-conversation-id]")) {
+      if (row.getClientRects().length) syncChat(row,true,batch);
+    }
+    for (let i=0;i<batch.length;i+=50) chrome.runtime.sendMessage({jobs:batch.slice(i,i+50)});
   }
+  const panelRoot=currentConversation();
+  if(panelRoot) syncChat(panelRoot);
   const contacts = [];
   for (const card of document.querySelectorAll(".job-card-wrapper,.job-card-wrap,.job-card-box,.job-card-container")) {
     const url = card.href || card.querySelector('a[href*="job_detail"]')?.href;
@@ -405,17 +570,195 @@ function mergeDetailRecruiter(row, network) {
   }
   return row;
 }
+function samePreview(row,saved) {
+  if(!saved || hasUnread(row)) return false;
+  const label=row.querySelector(".last-msg-text")?.innerText?.replace(/[\s\u200b]/g,"");
+  if(!label || /撤回|^\[|…$|\.\.\.$/.test(label)) return false;
+  const receipt=row.querySelector(".last-msg .message-status");
+  if(saved.side!==(receipt?"me":"boss")) return false;
+  if(receipt && (!receipt.matches(".status-delivery,.status-read") ||
+      receipt.matches(".status-read")!==saved.read)) return false;
+  let hash=0xcbf29ce484222325n;
+  for(const byte of new TextEncoder().encode(label))
+    hash=BigInt.asUintN(64,(hash^BigInt(byte))*0x100000001b3n);
+  return hash.toString(16)===saved.hash;
+}
+
+function hasUnread(row) {
+  const markers=".unread,.badge,.red-dot,.unread-count,.un-read,.unread-num,.msg-count,.badge-count,.notice-badge,.red-point,.dot,[class*=unread i],[class*=un-read i],[aria-label*=未读],[title*=未读],[data-unread]:not([data-unread='0']):not([data-unread=false]),[data-unread-count]:not([data-unread-count='0'])";
+  if(row.matches?.(markers)) return true;
+  const signals=row.querySelectorAll?.(markers) || [row.querySelector(markers)];
+  for(const signal of signals) {
+    if(!signal || signal.closest?.(".message-status,.send-status,.read-status,.status-delivery,.status-read,.status-unread")) continue;
+    if(signal.getClientRects && !signal.getClientRects().length) continue;
+    if(signal.textContent?.trim()==="0") continue;
+    return true;
+  }
+  return false;
+}
+
+// Index once per scan. Never traverse the full list for every local job.
+let chatIndex;
+function indexChats(ticket,targets) {
+  if(chatIndex?.ticket===ticket && ticket) return chatIndex;
+  const byBoss=new Map(), byName=new Map(), pending=new Set();
+  function add(map,key,t) {
+    if(!map.has(key)) map.set(key,[]);
+    map.get(key).push(t);
+  }
+  for(const t of targets) {
+    if(t.pendingRef) {pending.add(t.pendingRef);continue;}
+    add(byBoss,t.boss,t);
+    if(t.name && t.company) add(byName,chatLabel(t.name),t);
+  }
+  return chatIndex={ticket,byBoss,byName,pending};
+}
+function matchRows(rows,index) {
+  const picks=new Map(),counts=new Map();
+  for(const row of rows) {
+    const owner=chatEvidence(row);
+    if(!owner) continue;
+    const name=chatLabel(row.querySelector(".name-box .name-text")?.innerText);
+    const candidates=owner.boss ? index.byBoss.get(owner.boss) : index.byName.get(name);
+    if(!candidates) continue;
+    const hits=candidates.filter(t=>(!owner.key || owner.key===t.key) &&
+      (owner.boss || namedFriend(row,{...t,unique:true})));
+    if(!hits.length) continue;
+    const target=hits.length===1 ? {...hits[0],unique:true} : {...hits[0],choices:hits,saved:null};
+    picks.set(row,target);
+    counts.set(target.key,(counts.get(target.key)||0)+1);
+  }
+  for(const [row,t] of picks) if(counts.get(t.key)>1) picks.delete(row);
+  return picks;
+}
+function listedThread(row) {
+  if(!row.matches(".user-list-content li,[data-conversation-id]")) return;
+  const label=row.querySelector(".name-box");
+  const name=label?.querySelector(".name-text")?.innerText?.trim();
+  if(!name) return;
+  const [company="",role=""]=[...label.querySelectorAll("span:not(.name-text)")].map(e=>e.innerText.trim()).filter(Boolean);
+  const owner=chatEvidence(row) || {};
+  const image=row.querySelector(".figure img,.avatar img,img.avatar");
+  const avatar=image?.currentSrc || image?.src || "";
+  const ref=row.dataset.conversationId || owner.boss || JSON.stringify([name,company,role,avatar.split("?")[0]]);
+  return {ref,name,company,role,avatar,boss:owner.boss,jobKey:owner.key,
+    preview:row.querySelector(".last-msg-text")?.innerText?.trim().slice(0,90),unread:hasUnread(row)};
+}
+function readListed(rows,thread) {
+  const selected=rows.filter(row=>row.querySelector(".friend-content.selected,.friend-content.active") &&
+    listedThread(row)?.ref===thread.ref);
+  if(selected.length!==1 || hasUnread(selected[0])) return;
+  for(const panel of document.querySelectorAll(".chat-conversation,.chat-window,.chat-content,.chat-box,.chat-wrap,.chat-dialog")) {
+    if(!panel.getClientRects().length || panel.querySelector(".user-list-content") || !panel.querySelector(".chat-record .im-list")) continue;
+    const header=panel.querySelector(".name-content .name-text");
+    if(!header || chatLabel(header.innerText)!==chatLabel(thread.name)) continue;
+    const owner=chatEvidence(panel) || {};
+    if(thread.boss && owner.boss && thread.boss!==owner.boss) continue;
+    if(thread.jobKey && owner.key && thread.jobKey!==owner.key) continue;
+    const position=panel.querySelector(".chat-position-content .position-name");
+    const title=position?.innerText?.trim();
+    const jobKey=key(position?.closest("a")?.href) || thread.jobKey || owner.key;
+    const batch=[];
+    syncChat(panel,false,batch,true,{key:jobKey,boss:owner.boss || thread.boss});
+    return {...thread,jobKey,title,boss:owner.boss || thread.boss,chat:batch[0]?.chat};
+  }
+}
+const chatTail={label:"",revision:0};
 function visiblePrompt(selector) {
   return [...document.querySelectorAll(selector)].some(el =>
     el.getClientRects().length && getComputedStyle(el).visibility === "visible");
 }
 chrome.runtime.onMessage.addListener((m, sender, reply) => {
-  if (!m.scan && !m.renderedDetail) return;
+  if (!m.scan && !m.renderedDetail && !m.collectMessages) return;
   if (/安全验证|访问验证|验证码|访问受限|访问过于频繁/.test(document.title) ||
       visiblePrompt("iframe[src*='captcha'],.verify-wrap,.security-check"))
     return reply({blocked:true, diagnostic:{reason:"verify"}});
   if (/登录/.test(document.title) || visiblePrompt(".login-dialog, .login-register-box"))
     return reply({blocked:true, diagnostic:{reason:"login"}});
+  if (m.collectMessages) {
+    if (!/^\/web\/geek\/chat\/?$/.test(location.pathname)) return reply({blocked:true});
+    const jobs=[], unchanged=[], unread=[];
+    const rows=[...document.querySelectorAll(".user-list-content li,.user-list li,.chat-list li,[data-conversation-id]")].filter(r=>r.getClientRects().length);
+    if (visiblePrompt(".toast,.tip-text,[role=alert],.dialog-wrap") &&
+        [...document.querySelectorAll(".toast,.tip-text,[role=alert],.dialog-wrap")].some(el=>el.getClientRects().length && /频繁|访问受限|请稍后再试|验证码/.test(el.innerText))) return reply({blocked:true});
+    if(m.thread) return reply({jobs,thread:readListed(rows,m.thread)});
+    if(m.target) {
+      const panel=currentConversation();
+      const owner=panel && chatIdentity(panel);
+      const candidates=m.target.choices || [m.target];
+      const hits=[];
+      for(const t of candidates) {
+        const exact=owner?.key===t.key && owner.boss===t.boss;
+        const opened=exact ? panel : openedFriend(rows,{...t,unique:true});
+        if(opened) hits.push({opened,t});
+      }
+      const opened=hits.length===1 && hits[0].opened;
+      if(opened) syncChat(opened,false,jobs,true,hits[0].t);
+      return reply({jobs,rows:rows.length,panel:!!opened});
+    }
+    if(!m.reset && (Array.isArray(m.targets) || (m.ticket && chatIndex?.ticket===m.ticket))) {
+      const picks=matchRows(rows,indexChats(m.ticket,m.targets));
+      const done=new Set(m.done);
+      if(m.allThreads) {
+        for(const row of rows) {
+          const existing=picks.get(row);
+          const thread=listedThread(row);
+          if(existing && !existing.choices && !chatIndex.pending.has(thread?.ref)) continue;
+          if(thread) picks.set(row,{key:"list:"+thread.ref,thread});
+        }
+      }
+      for(const [row,target] of picks) {
+        if(done.has(target.key)) continue;
+        if(hasUnread(row)) {
+          if(target.thread) return reply({jobs,unchanged,unread,selected:target.key,thread:{...target.thread,unread:true}});
+          if(!target.choices) unread.push(target.key);
+          continue;
+        }
+        if(samePreview(row,target.saved)) {
+          unchanged.push(target.key);
+          continue;
+        }
+        const body=row.querySelector(".friend-content") || row;
+        if(row.matches("button,a,input") || row.closest(".job-card-wrapper,.job-op,form") ||
+           row.querySelector(".btn-startchat,.op-btn-chat") || body.closest("button,a,input")) continue;
+        row.scrollIntoView({block:"nearest"});
+        const image=body.querySelector(".figure img.image-circle,.figure img,.avatar img,img.avatar");
+        const avatar=image?.currentSrc || image?.src;
+        if(!row.isConnected || !row.contains(body)) continue;
+        if(hasUnread(row)) {
+          if(target.thread) return reply({jobs,unchanged,unread,selected:target.key,thread:{...target.thread,unread:true}});
+          if(!target.choices) unread.push(target.key);
+          continue;
+        }
+        body.click();
+        return reply({jobs,unchanged,unread,rows:rows.length,selected:target.key,thread:target.thread,choices:target.choices?.map(t=>t.key),
+          avatar:avatar?.startsWith("https://") && avatar.length<=2048 ? avatar : undefined});
+      }
+    }
+    const list=document.querySelector(".user-list-content") || rows.at(-1)?.parentElement;
+    let pane=rows.at(-1)?.parentElement || list;
+    while(pane && pane!==document.body) {
+      if(pane.clientHeight>0 && pane.scrollHeight>pane.clientHeight &&
+          /auto|scroll|overlay/.test(getComputedStyle(pane).overflowY)) break;
+      pane=pane.parentElement;
+    }
+    if(!pane || pane===document.body) pane=list;
+    if(!pane) return reply({safeUnread:true,allThreads:true,jobs,unread,rows:0,loading:true});
+    const height=pane.scrollHeight;
+    const bottom=pane.scrollTop+pane.clientHeight>=height-2;
+    const last=rows.at(-1);
+    const label=last?.querySelector(".name-box,.title-box")?.innerText || "";
+    // Keep the last visible identity in this document, only report its revision.
+    if(label!==chatTail.label) {
+      chatTail.label=label;
+      chatTail.revision++;
+    }
+    const loading=!!list?.querySelector(".loading:not([hidden]),[aria-busy=true],.loading-more")?.getClientRects().length;
+    if(m.reset) pane.scrollTop=0;
+    else if(!bottom) pane.scrollTop+=Math.max(1,pane.clientHeight*0.8);
+    else if(last && !loading) last.scrollIntoView({block:"end",inline:"nearest"});
+    return reply({safeUnread:true,allThreads:true,jobs,unchanged,unread,rows:rows.length,position:pane.scrollTop,height,bottom,loading,tail:chatTail.revision});
+  }
   if (m.scan) {
     if (!/^\/web\/geek\/jobs?\/?$/.test(location.pathname))
       return reply({blocked:true, diagnostic:{reason:"redirect"}});

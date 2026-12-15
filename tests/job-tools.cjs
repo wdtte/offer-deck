@@ -110,7 +110,11 @@ test("only explicitly numbered small changes can bypass the dialog", () => {
 });
 
 test("models choose tools directly and cannot supply unmanaged rules or commit flags", () => {
-  assert.equal(Object.keys(definitions).length, 20);
+  assert.equal(Object.keys(definitions).length, 21);
+  const history = definitions.get_job_conversation.inputSchema;
+  assert.ok(history.safeParse({id:1,repliesOnly:true}).success);
+  assert.ok(!history.safeParse({id:1,send:"hello"}).success);
+  assert.ok(!history.safeParse({id:1,limit:31}).success);
   const refresh = definitions.refresh_recruiter_activity.inputSchema;
   assert.ok(refresh.safeParse({ id: 47 }).success);
   assert.ok(!refresh.safeParse({ id: 0 }).success);

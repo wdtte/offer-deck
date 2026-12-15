@@ -1014,6 +1014,12 @@ export function Assistant({
           }
           if (name === "sync_status") return invoke(id, name);
           if (name === "delivery_progress") return call("delivery_progress");
+          if (name === "get_job_conversation") {
+            if ((readCount += 1) > 10) throw Error("每轮最多读取 10 个岗位");
+            const data = await call("conversation_history", {id:args.id,limit:args.limit ?? 15,repliesOnly:args.repliesOnly === true});
+            signal.throwIfAborted();
+            return data;
+          }
           if (name === "refresh_recruiter_activity") {
             if (!/(刷新|更新|补采|重查|重新查|实时|最新)/.test(input) || !/(活跃|在线|沟通|聊过|联系过|交换)/.test(input))
               throw Error("请明确要求刷新招聘者活跃度、沟通或交换状态");

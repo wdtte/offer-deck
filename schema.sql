@@ -393,3 +393,59 @@ CREATE VIEW IF NOT EXISTS resettable_failures AS
 CREATE TRIGGER IF NOT EXISTS revoke_attachment AFTER UPDATE OF attach ON plan_options
  WHEN OLD.attach IS NOT NEW.attach
  BEGIN UPDATE delivery_queue SET state='cancelled',authorized_until=0 WHERE state='queued' AND item_id=NEW.item; END;
+
+CREATE TABLE IF NOT EXISTS chat_sync_state(
+ job_id INTEGER PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
+ unread INTEGER NOT NULL CHECK(unread IN (0,1))
+);
+CREATE TRIGGER IF NOT EXISTS clear_sync_on_reassignment AFTER UPDATE OF recruiter_key ON jobs
+ WHEN NEW.recruiter_key IS NOT OLD.recruiter_key
+ BEGIN DELETE FROM chat_sync_state WHERE job_id=NEW.id; END;
+
+CREATE TABLE IF NOT EXISTS job_conversations(
+ job_id INTEGER PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
+ initiator TEXT, last_side TEXT NOT NULL, last_ms INTEGER NOT NULL,
+ mine_ms INTEGER NOT NULL, peer_ms INTEGER NOT NULL,
+ seen INTEGER NOT NULL, replied INTEGER NOT NULL, intent_code TEXT,
+ receipt_ms INTEGER NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS clear_chat_on_reassignment AFTER UPDATE OF recruiter_key ON jobs
+ WHEN NEW.recruiter_key IS NOT OLD.recruiter_key
+ BEGIN DELETE FROM job_conversations WHERE job_id=NEW.id; END;
+CREATE VIEW IF NOT EXISTS chat_summary AS
+ SELECT *,CASE intent_code WHEN 'invite' THEN '可继续沟通' WHEN 'decline' THEN '疑似拒绝'
+ WHEN 'unknown' THEN '意向不明' END intent,
+ CASE WHEN last_side='me' THEN iif(seen,'已读待回复','我已发消息')
+ WHEN intent_code='invite' THEN '可继续沟通' WHEN intent_code='decline' THEN '疑似拒绝'
+ WHEN initiator='boss' AND NOT replied THEN '对方主动联系' ELSE '待我回复' END progress
+ FROM job_conversations;
+
+CREATE TABLE IF NOT EXISTS conversation_messages(
+ id INTEGER PRIMARY KEY,
+ job_id INTEGER NOT NULL REFERENCES job_conversations(job_id) ON DELETE CASCADE,
+ message_key TEXT NOT NULL,
+ sender TEXT NOT NULL CHECK(sender IN ('me','boss')),
+ sent_ms INTEGER NOT NULL,
+ body TEXT NOT NULL,
+ UNIQUE(job_id,message_key)
+);
+CREATE INDEX IF NOT EXISTS conversation_order ON conversation_messages(job_id,sent_ms,id);
+
+CREATE TABLE IF NOT EXISTS recruiter_avatars(
+ id INTEGER PRIMARY KEY AUTOINCREMENT,
+ recruiter_key TEXT NOT NULL UNIQUE,
+ source TEXT NOT NULL,
+ image BLOB
+);
+
+CREATE TABLE IF NOT EXISTS pending_threads(
+ id INTEGER PRIMARY KEY AUTOINCREMENT,
+ ref TEXT NOT NULL UNIQUE,
+ meta TEXT NOT NULL CHECK(json_valid(meta))
+);
+CREATE TABLE IF NOT EXISTS pending_messages(
+ id INTEGER PRIMARY KEY AUTOINCREMENT,
+ thread_id INTEGER NOT NULL REFERENCES pending_threads(id) ON DELETE CASCADE,
+ identity TEXT NOT NULL, message TEXT NOT NULL CHECK(json_valid(message)),
+ UNIQUE(thread_id,identity)
+);

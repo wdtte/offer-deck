@@ -30,6 +30,11 @@ const jobs = Array.from({ length: 47 }, (_, i) => {
   return {
     id: 47 - i,
     url: "https://example.invalid/job_detail/" + (47 - i) + ".html",
+    ...(status === "contacted" ? {
+      progress: i % 2 ? "可继续沟通" : "疑似拒绝",
+      intent: i % 2 ? "可继续沟通" : "疑似拒绝", replied: 1, initiator: "me",
+      chatTime: Math.floor(Date.now()/1000)-3600,
+    } : status === "sent" ? {progress:"已读待回复",resumeSeen:new Date().toISOString()} : {}),
     contacted: ["contacted", "applied", "sent"].includes(status) ? 1 : null,
     title,
     company,
@@ -148,6 +153,10 @@ function page(p) {
   const { location, experience, detail } = p.filters;
   const hits = scoped.filter(
     (j) =>
+      (!p.filters.progress || p.filters.progress === j.progress ||
+        (p.filters.progress === "对方已回复" && j.replied) ||
+        (p.filters.progress === "已发简历" && j.resumeSeen) ||
+        (p.filters.progress === "待我回复" && j.intent === "可继续沟通")) &&
       (p.filters.activity === "默认" ? p.folder !== "all" || j.activityLabel !== "超过7天未活跃" :
         !p.filters.activity || p.filters.activity === "全部" || p.filters.activity === j.activityLabel) &&
       (!location || j.location === location) &&
@@ -205,8 +214,22 @@ const plan = new Map([
 ]);
 let lastReturn;
 async function mock(op, p) {
-  const row = jobs.find((j) => j.id === p.id);
+  const row = jobs.find((j) => j.id === Math.abs(p.id));
   switch (op) {
+    case "collect_messages":
+      await new Promise(resolve=>setTimeout(resolve,450));
+      return {count:jobs.filter(j=>j.progress).length,skipped:0};
+    case "open_messages":return true;
+    case "conversation_list":return jobs.filter(j=>j.progress).map((j,i)=>({
+      ...j,id:i===0?-j.id:j.id,avatar:i%2?undefined:"data:image/svg+xml,"+encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 40"><rect width="40" height="40" fill="#bdd8ed"/><circle cx="20" cy="17" r="12" fill="#35435c"/><circle cx="20" cy="19" r="8" fill="#ffd7b3"/><circle cx="20" cy="42" r="15" fill="#417598"/></svg>'),recruiter:j.recruiterName,role:j.recruiterRole,at:Math.floor(Date.now()/1000)-i*700,
+      incomingUnread:i===1,replyState:["待回复","未读","已读","未读"][i%4],preview:i===0?"你好，想和你进一步了解一下最近参与的项目和负责的工作内容，明天下午方便安排一次电话沟通吗？":j.intent==="疑似拒绝"?"抱歉，目前岗位不太合适。":j.intent?"明天下午方便面试吗？":"期待您的回复。"
+    }));
+    case "conversation_history":return {id:p.id,more:false,messages:[
+      "您好，我想了解一下"+row.title+"这个岗位。",
+      "你好，可以介绍一下最近的项目吗？😊",
+      "我负责过企业工作台和数据看板，期待您的回复。",
+      ...(row.intent?[row.id===44?"你好，想和你进一步了解一下最近参与的项目和负责的工作内容，明天下午方便安排一次电话沟通吗？":row.intent==="疑似拒绝"?"抱歉，目前岗位不太合适。":"明天下午方便面试吗？"]:[])
+    ].map((text,i)=>({text,id:i+1,sender:i%2?"boss":"me",at:Math.floor(Date.now()/1000)-(3-i)*120})).filter(m=>!p.repliesOnly || m.sender==="boss").slice(-(p.limit||60))};
     case "delivery_progress":return progress;
     case "batch_pause": progress.paused=p.paused; return true;
     case "batch_reset_failed":
@@ -387,7 +410,7 @@ async function mock(op, p) {
       }
       return running;
     case "open_chat":
-      if (!row?.exchanged) throw Error("未发现交换记录");
+      if (!row?.exchanged && !row?.progress && row?.status !== "review") throw Error("未发现沟通记录");
       return true;
     case "open":
       if (!jobs.some(job => job.url === p.url)) throw Error("无效的模拟岗位");

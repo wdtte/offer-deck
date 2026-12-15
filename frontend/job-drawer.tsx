@@ -51,6 +51,11 @@ type Detail = Recruiter & {
   appSent: string;
   contacted: number | null;
   exchanged?: boolean;
+  progress?: string;
+  chatTime?: number;
+  intent?: string;
+  initiator?: string;
+  replied?: number;
 };
 export function JobLink({ job, heading = false }: {
   job: Pick<Detail, "title" | "url">;
@@ -346,15 +351,15 @@ export function JobDrawer({ id, showApplication, close }: JobDrawerProps) {
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
                   <span>{communication(row)}</span>
-                  {row.exchanged && <>
-                    <Badge variant="secondary">有交换</Badge>
-                    <Button variant="link" size="sm" title="在浏览器打开 BOSS 直聘私信列表"
-                      onClick={() => call("open_chat", { id }).catch(error => toast.error(String(error)))}>
-                      查看私信 <ExternalLink data-icon="inline-end" />
-                    </Button>
-                  </>}
+                  {row.exchanged && <Badge variant="secondary">有交换</Badge>}
                 </div>
                 <small className="block text-muted-foreground">
+                  {row.progress && <span className="block">
+                    {row.initiator === "me" ? "我先打招呼 · " : row.initiator === "boss" ? "对方先联系 · " : ""}
+                    {row.progress}{!!row.replied && " · 对方已回复"}
+                    {!!row.chatTime && " · 最近消息 " + localMinute(row.chatTime)}
+                  </span>}
+                  {row.intent && <span className="block">招聘者最近消息 · 本机判断为{row.intent}，请以私信为准</span>}
                   岗位采集于 {localMinute(row.date)}
                   {row.observedAt && " · 活跃度采集于 " + localMinute(row.observedAt)}
                 </small>

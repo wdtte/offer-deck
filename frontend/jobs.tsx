@@ -51,6 +51,7 @@ type Row = Recruiter & {
   experience: string;
   status: string;
   date: string;
+  progress?: string;
   logo?: number;
   authorized?: number;
 };
@@ -70,7 +71,7 @@ const initial = {
   page: 1,
   size: 20,
   activeFirst: false,
-  filters: { activity: "默认", location: "", experience: "", detail: "" },
+  filters: { progress: "", activity: "默认", location: "", experience: "", detail: "" },
 };
 const states = [
   "new",
@@ -303,9 +304,12 @@ export function Jobs({
       accessorKey: "status",
       header: "状态",
       cell: ({ row: { original: r } }) => (
+        <div className="flex flex-col items-start gap-1">
         <Badge variant={r.status === "review" ? "destructive" : "secondary"}>
           {r.authorized ? "已授权" : phase(r.status)}
         </Badge>
+        {r.progress && <small className="text-muted-foreground">{r.progress}</small>}
+        </div>
       ),
     },
     { accessorKey: "date", header: "采集时间", cell: ({ row }) => localMinute(row.original.date) },
@@ -389,6 +393,7 @@ export function Jobs({
           options={{ all: "全部状态", ...Object.fromEntries(states.map((s) => [s, phase(s)])) }}
           onChange={(folder) => filter({ folder, filters: initial.filters })}
         />
+        {choice("progress", "沟通进度", ["可继续沟通", "疑似拒绝", "待我回复", "对方已回复", "对方主动联系", "我已发消息", "已读待回复", "超过3天未回复", "已发简历"])}
         {choice("location", "全部城市", page?.options.city)}
         {choice("experience", "全部经验", page?.options.exp)}
         {choice("detail", "岗位详情", ["待补采", "已补齐", "不可访问"])}

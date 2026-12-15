@@ -4,6 +4,7 @@ mod plans;
 mod connector;
 mod batch;
 mod recruiter;
+mod conversations;
 mod settings;
 mod lookup;
 mod inbox;
@@ -11,7 +12,6 @@ mod logos;
 use std::sync::{Condvar, Mutex};
 static DETAIL_WAKE: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
 static GREETING_PROMPT: Mutex<Option<String>> = Mutex::new(None);
-static GENERATING: Mutex<()> = Mutex::new(());
 static RELOAD_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 use rusqlite::{params, Connection};
 use serde_json::{json, Value as V};
@@ -64,19 +64,24 @@ fn run(app: &App, op: &str, p: V) -> ResultV {
     if op == "set_greeting_prompt" {
         let prompt = p["prompt"].as_str().ok_or("缺少模板")?.trim();
         *GREETING_PROMPT.lock().unwrap() = Some(if prompt.is_empty() {
-            "根据我的简历，用自然、礼貌的语气向招聘者打招呼，突出一项具体经验，控制在 80 字内。".to_owned()
+            "结合当前岗位的 JD 和我的简历，用自然、礼貌的语气向招聘者打招呼，突出一项具体经验，控制在 80 字内。".to_owned()
         } else {
             prompt.to_owned()
         });
         return Ok(json!(true));
     }
     if op == "inbox_version" {return inbox::version(app);}
+    if op=="collect_messages" { return conversations::request(app,&p); }
+    if op=="messages_done" { return conversations::finish(app,&p); }
     if op == "discover_jobs" { return lookup::request(app,&p); }
     if op == "discover_done" { return lookup::finish(p); }
     if matches!(op, "discovery" | "scan") {
         let enabled = if op == "discovery" { p["enabled"].as_bool() } else { None };
         let mut state = DISCOVERY.lock().unwrap();
         if op == "discovery" && p["once"] == true {
+            if p["messages"]==true {
+                if let Some(task)=conversations::claim(p["batchChats"]==true && p["safeUnread"]==true && p["allThreads"]==true){return Ok(task)}
+            }
             if let Some(task) = lookup::claim(&mut state) { return Ok(task); }
         }
         if op == "scan" { return Ok(state.update(None, true)); }
@@ -105,6 +110,7 @@ fn run(app: &App, op: &str, p: V) -> ResultV {
  "classification_rules"=>return agent::rules::load(&db),
  "save_classification_rules"=>return agent::rules::save(&db,&p),
  "agent_tool"=>return agent::run(&db,&p),
+ "recruiter_avatar"=>return logos::avatar(&db,id),
  "logo"=>return logos::read(&db,id),
  "settings"=>return settings::read(&db),
  "configure"=>return settings::save(&db,&p),
@@ -161,20 +167,25 @@ fn run(app: &App, op: &str, p: V) -> ResultV {
  "inbox_page"|"inbox_ids"|"assistant_rows"|"explore_jobs"=>return inbox::query(&db,op,&p),
  "list"|"job_detail"=>{
  let mut q=db.prepare("SELECT json_object('id',id,'tags',(SELECT json_group_array(tag) FROM job_tags WHERE job_id=inbox.id),'unavailable',EXISTS(SELECT 1 FROM detail_requests WHERE job_id=inbox.id AND result='unavailable'),'title',title,'company',company,'salary',salary,'location',location,'experience',experience,'description',description,'url',url,'date',collected_at,'body',body,'browserSeen',first_seen,'resumeSeen',resume_seen,'appSent',case when status='sent' AND task IS NOT NULL then finished_at end,
+ 'progress',c.progress,'intent',c.intent,'replied',c.replied,'chatTime',nullif(c.last_ms,0)/1000,'initiator',c.initiator,
  'status',status,'contacted',contacted,'exchanged',json(CASE WHEN EXISTS(SELECT 1 FROM job_exchanges WHERE job_id=inbox.id) THEN 'true' ELSE 'false' END),'analysis',analysis,'task',task,'attachment',filename,'authorized',status='queued' AND authorized_until>unixepoch(),
- 'recruiterName',r.display_name,'recruiterRole',r.role,'activityLabel',coalesce(r.activity_label,'未知'),'observedAt',r.observed_at,'confirmed',confirmed_body,'result',result_detail,'ready',recruiter_key IS NOT NULL) FROM inbox LEFT JOIN recruiter_activity r ON r.job_id=inbox.id WHERE inbox.id=?1 OR ?1 IS NULL ORDER BY id DESC")?;
+ 'recruiterName',r.display_name,'recruiterRole',r.role,'activityLabel',coalesce(r.activity_label,'未知'),'observedAt',r.observed_at,'confirmed',confirmed_body,'result',result_detail,'ready',recruiter_key IS NOT NULL) FROM inbox LEFT JOIN recruiter_activity r ON r.job_id=inbox.id LEFT JOIN chat_summary c ON c.job_id=inbox.id WHERE inbox.id=?1 OR ?1 IS NULL ORDER BY id DESC")?;
  let mut rows=vec![];
  for row in q.query_map([(op=="job_detail").then_some(id)],|r|r.get::<_,String>(0))?{rows.push(serde_json::from_str::<V>(&row?)?)}
  if op=="job_detail" {return rows.pop().ok_or_else(||"岗位不存在".into())}
  logos::attach(&db,&mut rows)?;
  return Ok(V::Array(rows))
  },
- "jobs"|"lookup_jobs"=>{
+ "jobs"|"lookup_jobs"|"message_jobs"=>{
+ let mut matches=std::collections::BTreeSet::new();
+ let mut added_messages=0;
  let mut ids = std::collections::BTreeSet::<i64>::new();
  let tx=db.unchecked_transaction()?;
- for j in p.as_array().ok_or("invalid jobs")?{
+ let incoming=if op=="message_jobs"{&p["jobs"]}else{&p};
+ for j in incoming.as_array().ok_or("invalid jobs")?{
  let f=|k:&str|j[k].as_str().unwrap_or("").trim();
  let key=f("key");
+ if op=="message_jobs" && !matches!(f("activity"),"contact"|"resume"){continue}
  if key.is_empty() && !f("logo").is_empty() {
    logos::register(&db,f("company"),f("logo"))?;
    continue
@@ -187,6 +198,11 @@ fn run(app: &App, op: &str, p: V) -> ResultV {
      "SELECT EXISTS(SELECT 1 FROM jobs WHERE platform='boss' AND job_key=? AND recruiter_key=?)",
      params![key,f("boss")],|r|r.get(0))?;
    if !matched {continue}
+   matches.insert(key);
+   added_messages+=conversations::observe(&tx,key,&j["chat"])?;
+   if op=="message_jobs" && j["chat"]["messages"].as_array().is_some_and(|m| !m.is_empty()) {
+     tx.execute("INSERT OR REPLACE INTO chat_sync_state(job_id,unread) SELECT id,0 FROM jobs WHERE job_key=? AND platform='boss'",[key])?;
+   }
  }
  if !f("title").is_empty(){
  let job_id:i64=db.query_row("INSERT INTO jobs(job_key,url,title,company,salary,location,experience,description,recruiter_key) VALUES(?,?,?,?,?,?,?,?,nullif(?,'')) ON CONFLICT(platform,job_key) DO UPDATE SET last_seen_at=CURRENT_TIMESTAMP,title=excluded.title,company=coalesce(nullif(excluded.company,''),company),salary=coalesce(nullif(excluded.salary,''),salary),location=coalesce(nullif(excluded.location,''),location),experience=coalesce(nullif(excluded.experience,''),experience),description=coalesce(nullif(excluded.description,''),description),recruiter_key=coalesce(excluded.recruiter_key,recruiter_key) RETURNING id",params![key,format!("https://www.zhipin.com/job_detail/{key}.html"),f("title"),f("company"),f("salary"),f("location"),f("experience"),f("description"),f("boss")],|r|r.get(0))?;
@@ -225,8 +241,16 @@ fn run(app: &App, op: &str, p: V) -> ResultV {
      [json!(ids).to_string()], |r| r.get(0))?;
    connector::log(&tx,"success","岗位同步",&titles)?;
  }
+ if op=="message_jobs" {
+   let rows=p["rows"].as_u64().unwrap_or_default();
+   let clicked=if p["clicked"]==true {"是"}else{"否"};
+   let panel=if p["panel"]==true {"已识别"} else {"未识别"};
+   connector::log(&tx,if matches.is_empty(){"warning"}else{"success"},"私信同步",
+     &format!("单次最多看到 {rows} 行，定位会话{clicked}，聊天窗口{panel}，提交 {} 条记录，匹配 {} 个岗位，新增 {added_messages} 条消息",incoming.as_array().unwrap().len(),matches.len()))?;
+ }
  agent::fts::flush(&tx)?;
  tx.commit()?;
+ if op=="message_jobs" {return Ok(json!(matches.len()))}
  if op=="lookup_jobs" { return Ok(json!(ids)); }
  1
  },
@@ -340,9 +364,16 @@ fn run(app: &App, op: &str, p: V) -> ResultV {
  if !child.wait()?.success(){return Err("复制到系统剪贴板失败".into())}
  1
  },
+ "conversation_list"=>return conversations::list(&db),
+ "conversation_history"=>return conversations::history(&db,&p),
+ "open_messages"=>{
+ let result=Command::new("open").arg("https://www.zhipin.com/web/geek/chat?ka=header-message").status()?;
+ if !result.success(){return Err("无法打开 BOSS 消息列表".into())}
+ 1
+ },
  "open_chat"=>{
- let exchanged:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM job_exchanges WHERE job_id=?)",[id],|r|r.get(0))?;
- if !exchanged {return Err("未发现该岗位的交换记录".into())}
+ let exchanged:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM job_exchanges WHERE job_id=?1 UNION ALL SELECT 1 FROM job_conversations WHERE job_id=?1 UNION ALL SELECT 1 FROM delivery_queue WHERE job_id=?1 AND state='review')",[id],|r|r.get(0))?;
+ if !exchanged {return Err("未发现该岗位的沟通记录".into())}
  Command::new("open").arg("https://www.zhipin.com/web/geek/chat").spawn()?;1
  },
  "open"=>{
@@ -368,6 +399,10 @@ fn run(app: &App, op: &str, p: V) -> ResultV {
  }
  let state=if archive { "cancelled" } else { s("state") };
  let changed=db.execute("UPDATE delivery_queue SET state=?,result_detail=?,finished_at=CURRENT_TIMESTAMP WHERE id=? AND state='sending' AND ? IN ('review','sent','skipped')",params![state,s("detail"),id,s("state")])?;
+ if changed==1 && state=="review" {
+   let key:String=tx.query_row("SELECT j.job_key FROM jobs j JOIN delivery_queue q ON q.job_id=j.id WHERE q.id=?",[id],|r|r.get(0))?;
+   conversations::reconcile(&tx,&key)?;
+ }
  if changed==1 && archive {
    tx.execute("UPDATE apply_plan_items SET status='removed' WHERE id=(SELECT item_id FROM delivery_queue WHERE id=?) AND status='pending'",[id])?;
  }
@@ -532,21 +567,11 @@ fn extension_request(app: &App, mut req: tiny_http::Request) {
         std::thread::spawn(move || {
             let outcome = if op == "greeting_prompt" {
                 GREETING_PROMPT.lock().unwrap().as_ref()
-                    .map(|prompt| json!({"prompt":prompt}))
+                    .map(|prompt| json!({"prompt":prompt,"requiresJob":true}))
                     .ok_or("App 正在加载模板，请稍后重新读取")
-            } else if let Ok(_guard) = GENERATING.try_lock() {
-                use std::io::Read;
-                let mut input = req.as_reader().take(32769);
-                match input.read_to_string(&mut body) {
-                    Ok(n) if n <= 32768 => {
-                        let p: V = serde_json::from_str(&body).unwrap_or_default();
-                        Connection::open(path).map_err(|_| "无法读取 App 配置")
-                            .and_then(|db| settings::greeting(&db, p["prompt"].as_str().unwrap_or("")))
-                    }
-                    _ => Err("无法读取提示词，请检查长度"),
-                }
             } else {
-                Err("正在生成文案，请稍后重试")
+                Connection::open(path).map_err(|_| "无法读取 App 配置")
+                    .and_then(|db| settings::greeting(&db, req.as_reader()))
             };
             let (code, data) = match outcome {
                 Ok(value) => (200, value),
@@ -593,7 +618,7 @@ fn extension_request(app: &App, mut req: tiny_http::Request) {
         });
         return;
     }
-    let discovery_post = matches!(op.as_str(), "discovery" | "discover_done")
+    let discovery_post = matches!(op.as_str(), "discovery" | "discover_done" | "messages_done")
         && req.method() == &tiny_http::Method::Post;
     let (code, out) = if ok
         && (discovery_post

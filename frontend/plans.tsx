@@ -411,6 +411,9 @@ export function Plans({ inspect }: { inspect: (id: number) => void }) {
         </FieldDescription>
         {day.reason && <Alert><AlertDescription>{day.reason}</AlertDescription></Alert>}
       </section>}
+      {filter === "todayReview" && pendingReview > 0 && (
+        <p className="text-sm text-muted-foreground">发送结果未确认。打开 BOSS 私信可自动核实有发送回执的默认招呼。专属文案和附件请逐项核对，避免重发。</p>
+      )}
       {batch && <Dialog open onOpenChange={v=>!v&&!busy&&review(undefined)}>
         <DialogContent className="max-h-[90dvh] sm:max-w-2xl">
           <DialogHeader>

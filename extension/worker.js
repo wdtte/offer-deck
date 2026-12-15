@@ -254,6 +254,166 @@ async function halt(kind) {
   await release(kind,true);
   await api("discovery",{enabled:false,blocked:true});
 }
+// Serialize navigation and the entire observation period, including the send receipt.
+let workspaceTail = Promise.resolve();
+function inWorkspace(fn) {
+  const task = workspaceTail.then(fn);
+  workspaceTail = task.catch(()=>{});
+  return task;
+}
+async function workspaceTab(url) {
+  const storage = chrome.storage.session;
+  const {applystWorkspace: saved} = await storage.get("applystWorkspace");
+  let tab;
+  if (saved) {
+    const current = await chrome.tabs.get(saved.id).catch(()=>null);
+    const owned = value => {
+      if (!value) return false;
+      const location = new URL(value);
+      const expected = new URL(saved.url);
+      return location.origin===expected.origin && location.pathname===expected.pathname;
+    };
+    if (current && current.windowId===saved.windowId && !current.pinned &&
+        owned(current.url) && (!current.pendingUrl || owned(current.pendingUrl))) {
+      // Preserve any verification page or unsent text the user has entered.
+      const [state] = await chrome.scripting.executeScript({
+        target:{tabId:current.id},func:()=>({
+          blocked:/安全验证|访问验证|验证码|登录|访问受限/.test(document.title) ||
+            !!document.querySelector(".verify-wrap,.security-check,iframe[src*='captcha']"),
+          draft:[...document.querySelectorAll("#chat-input,.chat-input textarea,.chat-input [contenteditable=true]")]
+            .some(el=>(el.value||el.innerText||"").trim())
+        })
+      });
+      if (!state?.result || state.result.blocked || state.result.draft) throw Error("请检查专窗验证或未发送草稿");
+      tab = await chrome.tabs.update(current.id,saved.url===url ? {active:true} : {active:true,url});
+    }
+  }
+  if (!tab) {
+    const win=await chrome.windows.create({url,type:"normal",focused:false});
+    tab=win.tabs?.[0];
+    if (!tab) throw Error("无法创建专窗");
+  }
+  await storage.set({applystWorkspace:{id:tab.id,windowId:tab.windowId,url}});
+  return tab;
+}
+const CHAT_INTERVAL_MS=500;
+async function collectMessages(ticket,targets,allThreads=false) {
+  const done=new Set(), unchanged=new Set(), unread=new Set();
+  let indexed=false;
+  const progress=(jobs=[],rows=0)=>api("messages_done",{ticket,partial:true,jobs,rows,clicked:true,panel:!!jobs.length});
+  try {
+    const tab=await workspaceTab("https://www.zhipin.com/web/geek/chat?ka=header-message");
+    const read=async options=>{
+      const current=await chrome.tabs.get(tab.id);
+      if(!/^https:\/\/www\.zhipin\.com\/web\/geek\/chat\/?(?:[?#]|$)/.test(current.url)) throw Error();
+      const page=await chrome.tabs.sendMessage(tab.id,{collectMessages:true,...options});
+      if(!page || page.blocked || !Array.isArray(page.jobs)) throw Error("blocked");
+      return page;
+    };
+    for(let i=0;i<15;i++){
+      await sleep(1000);
+      if((await chrome.tabs.get(tab.id)).status==="complete") break;
+    }
+    await progress();
+    let ready;
+    try { ready=await read({reset:true}); } catch(e) { if(!/Receiving end does not exist|Could not establish connection/.test(e.message)) throw e; }
+    if(!ready?.safeUnread || (allThreads && !ready.allThreads)) {
+      await chrome.tabs.reload(tab.id);
+      await sleep(1500);
+      const fresh=await read({reset:true});
+      if(!fresh.safeUnread || (allThreads && !fresh.allThreads)) throw Error("请刷新私信页");
+    }
+    let previous="", stillSince=0, lastHeartbeat=Date.now();
+    let next=Math.min(Date.now()+CHAT_INTERVAL_MS,(await chrome.storage.session.get("nextChatClick")).nextChatClick||0);
+    let scrolling=true, stillLoading=0;
+    while(true) {
+      await sleep(Math.max(scrolling ? 500 : 0,next-Date.now()));
+      if(Date.now()-lastHeartbeat>15000){
+        await progress();
+        lastHeartbeat=Date.now();
+      }
+      const page=await read({ticket,allThreads,targets:indexed?undefined:targets,done:[...done]});
+      indexed=Array.isArray(page.unchanged);
+      for(const key of page.unchanged || []) unchanged.add(key);
+      const flags=[];
+      for(const key of page.unread || []) {
+        const t=targets.find(t=>t.key===key);
+        if(!t || unread.has(key)) continue;
+        unread.add(key);
+        done.add(key);
+        unchanged.delete(key);
+        flags.push({key,boss:t.boss});
+      }
+      if(flags.length) await api("messages_done",{ticket,partial:true,jobs:[],unread:flags});
+      if(!page.selected) {
+        scrolling=true;
+        const cursor=JSON.stringify([page.position,page.height,page.rows,page.tail]);
+        if(cursor!==previous || page.loading) {
+          previous=cursor;
+          stillSince=Date.now();
+        } else if(Date.now()-stillSince>=6000 && page.bottom) {
+          break;
+        }
+        if(Date.now()-stillSince>20000 && !page.loading) throw Error("列表未能继续滚动");
+        if(!page.loading) {stillLoading=0;continue;}
+        if(!stillLoading) stillLoading=Date.now();
+        if(Date.now()-stillLoading>30000) throw Error("列表加载超时");
+        continue;
+      }
+      scrolling=false;
+      previous="";
+      if(page.thread) {
+        done.add(page.selected);
+        let thread=page.thread;
+        if(thread.unread) unread.add(page.selected);
+        else {
+          next=Date.now()+CHAT_INTERVAL_MS;
+          await chrome.storage.session.set({nextChatClick:next});
+          for(let attempt=0;attempt<6;attempt++) {
+            await sleep(500);
+            const result=await read({thread:page.thread});
+            if(result.thread) thread=result.thread;
+            if(thread.chat?.messages?.length) break;
+          }
+        }
+        const messages=thread.chat?.messages || [];
+        for(let i=0;i<Math.max(1,messages.length);i+=50) {
+          await api("messages_done",{ticket,partial:true,jobs:[],thread:{...thread,
+            chat:thread.chat && {...thread.chat,messages:messages.slice(i,i+50)}}});
+        }
+        lastHeartbeat=Date.now();
+        continue;
+      }
+      const target=targets.find(t=>t.key===page.selected);
+      if(!target || done.has(target.key)) throw Error();
+      done.add(target.key);
+      unchanged.delete(target.key);
+      next=Date.now()+CHAT_INTERVAL_MS;
+      await chrome.storage.session.set({nextChatClick:next});
+      const choices=page.choices ? targets.filter(t=>page.choices.includes(t.key)) : [target];
+      let job;
+      for(let attempt=0;attempt<16;attempt++) {
+        await sleep(500);
+        const opened=await read({target:{...target,choices}});
+        job=opened.jobs.find(j=>choices.some(t=>j.key===t.key && j.boss===t.boss) && j.chat?.messages?.length);
+        if(job) break;
+      }
+      const matched=job || (choices.length===1 && target);
+      if(page.avatar && matched) await api("messages_done",{ticket,partial:true,jobs:[],
+        portrait:{key:matched.key,boss:matched.boss,source:page.avatar}});
+      if(job) {
+        const messages=job.chat.messages;
+        for(let i=0;i<messages.length;i+=50) {
+          await progress([{...job,chat:{...job.chat,messages:messages.slice(i,i+50)}}],page.rows);
+        }
+      } else await progress();
+      lastHeartbeat=Date.now();
+    }
+  } catch {
+    return api("messages_done",{ticket,blocked:true,attempted:done.size-unread.size,unreadCount:unread.size});
+  }
+  return api("messages_done",{ticket,attempted:done.size-unread.size,unreadCount:unread.size,unchanged:unchanged.size});
+}
 async function listenDetails() {
   if (listening || reloading) return;
   listening = true;
@@ -265,7 +425,11 @@ async function listenDetails() {
         await sleep(Math.min(1000,detailAfter-Date.now()));
         continue;
       }
-      const active = await api("discovery",{once:true});
+      const active = await api("discovery",{once:true,messages:true,batchChats:true,safeUnread:true,allThreads:true});
+      if(active?.messageTicket) {
+        await inWorkspace(()=>collectMessages(active.messageTicket,active.targets,active.allThreads));
+        continue;
+      }
       if (active?.waiting) {
         await sleep(1000);
         continue;
@@ -344,12 +508,13 @@ async function poll() {
   busy = true;
   try {
     if (!(await store.get("token")).token) return;
+    await inWorkspace(async()=>{
     const job = await api("claim_v3");
     if (!job) return;
     await store.set({ running: true, status: job.title });
     let result;
     try {
-      const tab = await chrome.tabs.create({ url: job.url, active: true });
+      const tab = await workspaceTab(job.url);
       for (let i = 0; i < 30; i++) {
         await sleep(500);
         if ((await chrome.tabs.get(tab.id)).status === "complete") break;
@@ -367,6 +532,7 @@ async function poll() {
     };
     await api("result", { id: job.id, ...result });
     await store.set({ status: result.detail });
+    });
   } catch (e) {
     await store.set({ status: String(e) + "，请检查队列" });
   } finally {
@@ -451,6 +617,22 @@ async function deliver(job) {
   for (let i = 0; i < 15; i++) {
     await wait();
     if (quota()) return exhausted();
+    if (job.platformDefault && !job.image && same() && label(button) === "继续沟通") {
+      // A changed button alone can also mean that a conversation was opened.
+      for (const msg of visible(mineSelector)) {
+        const box = msg.closest("[data-boss-id],[data-bossid],[data-encrypt-boss-id]");
+        if (!box || (box.dataset.bossId || box.dataset.bossid || box.dataset.encryptBossId) !== job.boss ||
+            (box.dataset.jobId && !job.url.endsWith("/"+box.dataset.jobId+".html")) ||
+            previous.has(msg) || msg.matches(".failed,.sending,.error,[data-status='failed'],[data-status='sending']") ||
+            msg.querySelector(".send-fail,.send-error,.sending,.message-fail,.resume-card,.image-message")) continue;
+        const receipt = msg.querySelector(".message-status,.send-status,.msg-status,.read-status")?.innerText?.trim();
+        const raw = msg.dataset.timestamp || msg.dataset.time;
+        if (raw && !(Number(raw)*(raw.length===10?1000:1) >= Math.floor(started/1000)*1000 &&
+            Number(raw)*(raw.length===10?1000:1) <= Date.now()+1000)) continue;
+        if (/^(已发送|已读|对方已读)$/.test(receipt) && msg.querySelector(".text,.message-text,.text-content")?.innerText?.trim())
+          return {...stages,conversation:"ok",text:"ok",state:"sent",detail:"沟通按钮已更新，已核对本人招呼回执"};
+      }
+    }
     const inputs = visible("#chat-input,.chat-input [contenteditable=true]");
     if (inputs.length !== 1) continue;
     const input = inputs[0],
@@ -468,8 +650,10 @@ async function deliver(job) {
       if (previous.has(el)) return false;
       const raw = el.dataset?.timestamp || el.dataset?.time;
       if (!raw) return !initial.has(el);
+      // BOSS may report only whole seconds.
+
       const at = Number(raw) * (raw.length === 10 ? 1000 : 1);
-      return Number.isFinite(at) && at >= started && at <= Date.now() + 1000;
+      return Number.isFinite(at) && at >= (raw.length === 10 ? Math.floor(started/1000)*1000 : started) && at <= Date.now() + 1000;
     };
     if (!job.platformDefault) {
       if (mine().length || input.innerText?.trim() || input.value)
@@ -500,8 +684,9 @@ async function deliver(job) {
         mine().some(
           (el) =>
             (job.platformDefault ? fresh(el) && !!el.innerText?.trim() : el.innerText.trim() === job.body) &&
-            !el.matches?.(".error,.failed,.sending") &&
-            !el.querySelector(".error,.failed,.sending"),
+            !el.matches?.(".error,.failed,.sending,.send-fail,[data-status='failed'],[data-status='sending']") &&
+            !/发送失败|发送中/.test(el.querySelector(".message-status,.send-status,.msg-status")?.innerText || "") &&
+            !el.querySelector(".error,.failed,.sending,.send-error,.send-fail,.message-fail"),
         )
       ) {
         stages.text="ok";
@@ -549,5 +734,5 @@ async function deliver(job) {
     }
     break;
   }
-  return review("未确认发送结果，请核实");
+  return review(stages.conversation==="ok" ? "会话已打开，未确认新消息" : "已点击立即沟通，未取得会话回执");
 }

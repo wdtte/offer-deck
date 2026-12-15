@@ -31,7 +31,13 @@ const FILTER:&str=", scoped AS NOT MATERIALIZED (
  ELSE '已补齐' END detail
  FROM base WHERE CASE WHEN ?1='all' THEN state!='ignored' ELSE state=?1 END
 ), hits AS NOT MATERIALIZED (
- SELECT * FROM scoped WHERE (?2='' OR city=?2) AND (?3='' OR exp=?3) AND (?4='' OR detail=?4)
+ SELECT scoped.*,c.progress FROM scoped LEFT JOIN chat_summary c ON c.job_id=scoped.id WHERE
+ CASE ?7 WHEN '' THEN 1 WHEN '对方已回复' THEN c.replied WHEN '对方主动联系' THEN c.initiator='boss'
+ WHEN '超过3天未回复' THEN c.last_side='me' AND c.last_ms>0 AND c.last_ms<(unixepoch()-259200)*1000
+ WHEN '已发简历' THEN scoped.resume_seen IS NOT NULL
+ WHEN '待我回复' THEN c.last_side='boss' AND c.intent_code IS NOT 'decline'
+ WHEN '我已发消息' THEN c.last_side='me'
+ ELSE c.progress=?7 END AND (?2='' OR city=?2) AND (?3='' OR exp=?3) AND (?4='' OR detail=?4)
  AND CASE ?6 WHEN '' THEN 1 WHEN '全部' THEN 1 WHEN '默认' THEN ?1!='all' OR activity_rank!=6 ELSE activity_label=?6 END
  AND (?5='' OR instr(lower(concat_ws(' ',title,company,coalesce(location,''),coalesce(experience,''),
  (SELECT group_concat(tag,' ') FROM job_tags WHERE job_id=scoped.id))),lower(?5))>0)
@@ -101,6 +107,7 @@ pub fn query(db: &Connection, op: &str, p: &V) -> ResultV {
         f("detail"),
         p["q"].as_str().unwrap_or(""),
         f("activity"),
+        f("progress"),
     ];
     let prefix = format!("{BASE}{FILTER}");
     if op == "inbox_ids" {
@@ -150,11 +157,11 @@ pub fn query(db: &Connection, op: &str, p: &V) -> ResultV {
     }
     let jobs=records(tx.prepare(&format!("{prefix} SELECT json_object('id',id,'title',title,'company',company,'url',url,
       'location',location,'experience',experience,'salary',salary,'activityLabel',activity_label,'recruiterName',display_name,'recruiterRole',role,'status',state,'observedAt',observed_at,'date',collected_at,'unavailable',unavailable,
-      'logo',(SELECT id FROM company_logos WHERE company=hits.company),
+      'progress',progress,'logo',(SELECT id FROM company_logos WHERE company=hits.company),
       'authorized',status='queued' AND authorized_until>unixepoch())
-      FROM hits ORDER BY CASE WHEN ?7 THEN activity_rank END,
-      CASE WHEN ?7 THEN observed_at/60 END DESC,CASE WHEN ?7 THEN substr(collected_at,1,16) END DESC,id DESC LIMIT ?8 OFFSET ?9"))?,
-      params![args[0],args[1],args[2],args[3],args[4],args[5],p["activeFirst"]==true,size,(page-1)*size])?;
+      FROM hits ORDER BY CASE WHEN ?8 THEN activity_rank END,
+      CASE WHEN ?8 THEN observed_at/60 END DESC,CASE WHEN ?8 THEN substr(collected_at,1,16) END DESC,id DESC LIMIT ?9 OFFSET ?10"))?,
+      params![args[0],args[1],args[2],args[3],args[4],args[5],args[6],p["activeFirst"]==true,size,(page-1)*size])?;
     Ok(
         json!({"jobs":jobs,"page":page,"size":size,"count":n,"counts":counts,"total":total,"jd":jd,
         "missing":missing,"eligible":eligible,"options":options}),

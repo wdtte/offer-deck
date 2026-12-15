@@ -8,18 +8,22 @@ async function verifyPopup() {
   const calls = [];
   let copied, changed;
   const state = {token: "test"};
+  const job = {title:"后端开发", company:"测试公司", description:"负责服务端开发"};
+  const detail = {...job, key:"a_b-123", boss:"private"};
+  const tab = {id:1, url:"https://www.zhipin.com/job_detail/a_b-123.html?from=test"};
   const context = {
     document: {querySelector: $},
     navigator: {clipboard: {writeText: async text => { copied = text; }}},
     chrome: {
+      tabs: {query:async () => [tab], sendMessage:async () => detail},
       runtime: {getManifest: () => ({version: "mock"})},
       storage: {local: {get: async () => state}, onChanged: {addListener(fn) { changed = fn; }}},
     },
-    AbortSignal,
+    AbortSignal, URL, setTimeout, clearTimeout, setInterval, clearInterval,
     async fetch(url, options) {
       assert.equal(options.headers["X-Token"], "test");
       calls.push([url.split("/").pop(), JSON.parse(options.body)]);
-      return {ok:true, json:async () => url.endsWith("_prompt") ? {prompt:"预设"} : {text:"您好"}};
+      return {ok:true, json:async () => url.endsWith("_prompt") ? {prompt:"预设",requiresJob:true} : {text:"您好"}};
     },
   };
   await vm.runInNewContext(fs.readFileSync("extension/popup.js", "utf8"), context);
@@ -37,7 +41,7 @@ async function verifyPopup() {
   assert.equal($("#generate").disabled, true);
   await $("#generate").onclick();
   await pending;
-  assert.deepEqual(calls.slice(1), [["greeting", {prompt:"简短"}]]);
+  assert.deepEqual(calls.slice(1), [["greeting", {prompt:"简短",job}]]);
   assert.equal($("#draft").hidden, false);
   await $("#copy").onclick();
   assert.equal(copied, "您好");
@@ -46,6 +50,24 @@ async function verifyPopup() {
   $("#result").select = () => { selected = true; };
   await $("#copy").onclick();
   assert.ok(selected);
+  detail.description = "";
+  await $("#generate").onclick();
+  assert.match($("#notice").textContent, /完整岗位/);
+  detail.description = job.description;
+  const original = tab.url;
+  tab.url = "https://www.zhipin.com/web/geek/job";
+  await $("#generate").onclick();
+  assert.match($("#notice").textContent, /详情页/);
+  tab.url = original;
+  tab.id++;
+  await $("#generate").onclick();
+  assert.match($("#notice").textContent, /变化/);
+  assert.equal(calls.length, 2);
+  tab.id--;
+  context.fetch = async () => { throw new DOMException("timeout", "TimeoutError"); };
+  await $("#generate").onclick();
+  assert.match($("#notice").textContent, /超时/);
+  assert.equal($("#generate").disabled, false);
   context.fetch = async () => ({ok:false, json:async () => ({error:"请检查模型"})});
   await $("#generate").onclick();
   assert.equal($("#notice").textContent, "请检查模型");
@@ -112,6 +134,13 @@ async function simulate(boss, prior, image, mode) {
     getClientRects: () => [1],
     click() {
       clicks++;
+      if(mode==="receipt" || mode==="changedOnly") {
+        button.innerText="继续沟通";
+        if(mode==="receipt") messages.push({
+          closest:()=>root, dataset:{}, matches:()=>false,getClientRects:()=>[1],
+          querySelector:q=>q.includes("message-status")?{innerText:"已发送"}:q.startsWith(".text,")?{innerText:"你好"}:null
+        });
+      }
       if(mode==="default" || mode==="old") messages.push({dataset:{timestamp:String(mode==="old"?1:Date.now())},innerText:"平台招呼",querySelector:()=>null});
     },
   };
@@ -137,6 +166,7 @@ async function simulate(boss, prior, image, mode) {
   const document = {
     querySelector: q => q.includes("h1") ? { textContent: job.title } : null,
     querySelectorAll(q) {
+      if (q.includes("item-myself")) return messages;
       if (q.includes("#chat-input")) return [input];
       if (q.includes(".btn-startchat")) {
         if (mode === "header" && !q.includes(".job-detail-header")) return [];
@@ -159,7 +189,7 @@ async function simulate(boss, prior, image, mode) {
     "(" + source.slice(source.indexOf("async function deliver(")) + ")",
     {URL,DataTransfer:class {files=[];items={add:f=>this.files.push(f)}},Event,File,atob, document, location: { href: job.url }, setTimeout: (f) => f() },
   );
-  const result=await deliver({...job,image,platformDefault:["default","old","unknown"].includes(mode),expires:mode==="expired"?1:undefined})
+  const result=await deliver({...job,image,platformDefault:["default","old","unknown","receipt","changedOnly"].includes(mode),expires:mode==="expired"?1:undefined})
   if(mode==="quota") assert.equal(result.quota,true)
   if(mode==="default") assert.equal(result.text,"ok")
   if(image)assert.equal(photos.length,1)
@@ -182,6 +212,8 @@ async function simulate(boss, prior, image, mode) {
   assert.deepEqual(await simulate("abc"), ["sent", 1, 1]);
   assert.deepEqual(await simulate("abc",false,"YWJj"),["sent",1,1]);
   assert.deepEqual(await simulate("abc",false,null,"default"),["sent",1,0]);
+  assert.deepEqual(await simulate("abc",false,null,"receipt"),["sent",1,0]);
+  assert.deepEqual(await simulate("abc",false,null,"changedOnly"),["review",1,0]);
   assert.deepEqual(await simulate("abc",false,null,"old"),["review",1,0]);
   assert.deepEqual(await simulate("abc",false,null,"unknown"),["review",1,0]);
   assert.deepEqual(await simulate("abc",false,null,"expired"),["review",0,0]);
@@ -538,3 +570,204 @@ async function checkPairing() {
   assert.equal(saved.token, "mock-token");
 }
 checkPairing().catch(error => { console.error(error); process.exitCode=1; });
+
+{
+  const batch=[];
+  const preview={dataset:{sender:"boss"},innerText:"方便发一份简历吗？",matches:()=>false,querySelector:()=>null};
+  const row={dataset:{jobId:"demo",bossId:"abc"},querySelector:()=>preview,querySelectorAll:()=>[]};
+  syncChat(row,true,batch);
+  syncChat(row,true,batch);
+  assert.equal(batch.length,1);
+  assert.equal(batch[0].chat.intent,"invite");
+  assert.ok(!JSON.stringify(batch).includes("简历"));
+  preview.innerText="很抱歉，岗位不太合适";
+  syncChat(row,true,batch);
+  assert.equal(batch[1].chat.intent,"decline");
+  preview.innerText="如果不合适可以再聊";
+  syncChat(row,true,batch);
+  assert.equal(batch[2].chat.intent,"unknown");
+  preview.dataset.sender="";
+  syncChat(row,true,batch);
+  assert.equal(batch.length,3);
+}
+
+{
+  const bubble=(sender,text)=>({dataset:{sender},matches:()=>false,
+    querySelector:q=>q.startsWith(".text,")?{innerText:text}:null});
+  const nodes=[bubble("me","您好"),bubble("boss","方便面试吗")];
+  const panel={dataset:{bossId:"b",jobId:"j2"},querySelectorAll:q=>q.includes("job_detail")?[]:nodes};
+  syncChat(panel);
+  assert.deepEqual(Array.from(events.at(-1).chat.messages,m=>m.text),["您好","方便面试吗"]);
+  const n=events.length;
+  nodes[0].dataset.jobId="wrong";
+  nodes.push(bubble("boss","其他岗位"));
+  syncChat(panel);
+  assert.equal(events.length,n);
+}
+
+{
+  const {test}=require("node:test");
+  test("delivery and messages serialize in a single owned tab and preserve drafts",async()=>{
+    let saved={}, current, opened=0, draft=false;
+    const chrome={
+      storage:{session:{get:async()=>saved,set:async value=>{saved=value}}},
+      tabs:{get:async()=>current,update:async(id,props)=>Object.assign(current,props)},
+      windows:{create:async({url})=>({tabs:[current={id:++opened,windowId:20,url}]})},
+      scripting:{executeScript:async()=>[{result:{draft}}]}
+    };
+    const code=source.slice(source.indexOf("let workspaceTail"),source.indexOf("async function collectMessages("));
+    const {workspaceTab,inWorkspace}=vm.runInNewContext(code+";({workspaceTab,inWorkspace})",{chrome,URL});
+    const job="https://www.zhipin.com/job_detail/a.html", chat="https://www.zhipin.com/web/geek/chat";
+    const order=[];
+    await Promise.all([inWorkspace(async()=>{
+      await workspaceTab(job);
+      order.push("start");
+      await Promise.resolve();
+      assert.equal(current.url,job);
+      order.push("end");
+    }),inWorkspace(async()=>{await workspaceTab(chat);order.push("chat")})]);
+    assert.deepEqual(order,["start","end","chat"]);
+    assert.equal(opened,1);
+    draft=true;
+    await assert.rejects(workspaceTab(job),/草稿/);
+    assert.equal(current.url,chat);
+    draft=false;
+    current=null;
+    await workspaceTab(chat);
+    assert.equal(opened,2);
+    const original=current;
+    original.url="https://example.invalid/";
+    await workspaceTab(job);
+    assert.equal(original.url,"https://example.invalid/");
+    assert.equal(opened,3);
+  });
+}
+
+{
+  const {targetRows,chatIdentity}=vm.runInNewContext(collect.slice(collect.indexOf('function chatEvidence'),collect.indexOf('function syncChat('))+';({targetRows,chatIdentity})',{key:()=>undefined,location:{href:""}});
+  const row=(bossId,jobId)=>({dataset:{bossId,jobId},querySelectorAll:()=>[],contains:()=>false});
+  const t={boss:"b",key:"j"},onlyBoss=row("b"),exact=row("b","j");
+  assert.equal(targetRows([onlyBoss,row("x")],t)[0],onlyBoss);
+  assert.equal(chatIdentity(onlyBoss),undefined);
+  assert.equal(targetRows([row("b","other")],t).length,0);
+  assert.equal(targetRows([onlyBoss,row("b")],t).length,2);
+  assert.equal(targetRows([onlyBoss,exact],t)[0],exact);
+}
+
+{
+  const {targetRows}=vm.runInNewContext(collect.slice(collect.indexOf("function chatEvidence"),collect.indexOf("function syncChat("))+";({targetRows})",{location:{href:""},key:()=>undefined});
+  const t={key:"a",boss:"b",name:"李女士",company:"模拟公司",unique:true};
+  const row={dataset:{},matches:()=>true,contains:()=>false,querySelectorAll:()=>[],
+    querySelector:()=>({querySelector:()=>({innerText:"李女士"}),querySelectorAll:()=>[{innerText:"模拟公司"},{innerText:"HR"}]})};
+  assert.equal(targetRows([row],t).length,1);
+  assert.equal(targetRows([row],{...t,unique:false}).length,0);
+  assert.equal(targetRows([row],{...t,company:"其他"}).length,0);
+  assert.equal(targetRows([row,{...row}],t).length,2);
+  assert.equal(targetRows([{...row,dataset:{jobId:"wrong"}}],t).length,0);
+}
+
+require("node:test").test("batch chat waits between opens, saves incrementally and stops at a restriction", async()=>{
+  const targets=["one","two","three"].map(key=>({key,boss:"b"+key}));
+  let now=0, tabs=0, opened=[], saved=[], end, probes=0;
+  const session={get:async()=>({}),set:async()=>{}};
+  const url="https://www.zhipin.com/web/geek/chat";
+  const chrome={storage:{session},tabs:{
+    get:async()=>({url,status:"complete"}),
+    sendMessage:async(id,m)=>{
+      assert.equal(id,42);
+      if(m.reset)return {jobs:[],safeUnread:true};
+      if(m.target){
+        if(m.target.key==="two" && ++probes===2) return {blocked:true};
+        if(m.target.key==="two") return {jobs:[]};
+        return {jobs:[{...m.target,chat:{messages:[{text:"模拟"}]}}]};
+      }
+      opened.push(now);
+      return {jobs:[],rows:3,selected:targets[m.done.length].key};
+    }
+  }};
+  const run=vm.runInNewContext(source.slice(source.indexOf("const CHAT_INTERVAL_MS"),source.indexOf("async function listenDetails()"))+";collectMessages",{
+    chrome,Date:{now:()=>now},sleep:async ms=>{now+=ms},workspaceTab:async()=>{tabs++;return {id:42}},
+    api:async(_,data)=>{if(data.partial) saved.push(...data.jobs.map(j=>j.key));else end=data}
+  });
+  await run("test",targets);
+  assert.equal(tabs,1);
+  assert.equal(opened.length,2);
+  assert.equal(opened[1]-opened[0],500);
+  assert.deepEqual(saved,["one"]);
+  assert.equal(end.blocked,true);
+});
+
+require("node:test").test("chat traverses delayed virtual pages with only 40 mounted rows",async()=>{
+  const targets=Array.from({length:83},(_,i)=>({key:"k"+i,boss:"b"+i}));
+  let t=0, batch=0, idle=0, end, saved=0;
+  const url="https://www.zhipin.com/web/geek/chat";
+  const chrome={storage:{session:{get:async()=>({}),set:async()=>{}}},tabs:{
+    get:async()=>({url,status:"complete"}),
+    sendMessage:async(id,m)=>{
+      if(m.reset)return {jobs:[],safeUnread:true};
+      if(m.target)return {jobs:[{...m.target,chat:{messages:[{text:"模拟"}]}}]};
+      const page=targets.slice(batch*40,batch*40+40);
+      const hit=page.find(row=>!m.done.includes(row.key));
+      if(hit)return {jobs:[],selected:hit.key};
+      if(++idle===9 && batch<2){batch++;idle=0}
+      return {jobs:[],rows:40,height:2000,position:1600,bottom:true,tail:batch};
+    }
+  }};
+  const run=vm.runInNewContext(source.slice(source.indexOf("const CHAT_INTERVAL_MS"),source.indexOf("async function listenDetails()"))+";collectMessages",{
+    chrome,Date:{now:()=>t},sleep:async ms=>{t+=ms;if(t>120000)throw Error("loop")},workspaceTab:async()=>({id:42}),
+    api:async(_,data)=>{if(data.partial)saved+=data.jobs.length;else end=data}
+  });
+  await run("test",targets);
+  assert.equal(end.attempted,83);
+  assert.equal(saved,83);
+  assert.ok(idle>=12);
+  assert.ok(!end.blocked);
+});
+
+{
+  const read=vm.runInNewContext(collect.slice(collect.indexOf("const observedChats"),collect.indexOf("function currentConversation"))+";({openedFriend,syncChat})",
+    {document:{querySelectorAll:()=>[root]},location:{href:""},key:()=>undefined});
+  const target={key:"demo",boss:"b",name:"测试",company:"合成公司",unique:true,title:"工程师"};
+  const row={dataset:{},matches:q=>q===".user-list-content li",contains:()=>false,querySelectorAll:()=>[],
+    querySelector:q=>q.includes(".friend-content.selected")?{}:q.includes(".name-box")?{
+      querySelector:()=>({innerText:"测试"}),querySelectorAll:()=>[{innerText:"合成公司"}]}:null};
+  const message=(mine,text)=>({dataset:{},closest:()=>({}),matches:q=>q.includes(mine?"item-myself":"item-friend"),
+    querySelector:q=>q.includes("p .text-content") && text ? {innerText:text}:null});
+  const root={dataset:{},getClientRects:()=>[1],querySelectorAll:q=>q.includes("job_detail")?[]:
+    [message(true,"您好"),message(false,"方便面试吗"),message(false,null)],
+    querySelector:q=>q.includes(".item-myself")?{}:q.includes(".position-name")?{innerText:"工程师"}:
+      q.includes(".name-content")?{innerText:"测试"}:null};
+  const jobs=[];
+  assert.equal(read.openedFriend([row],{...target,title:"不符"}),undefined);
+  assert.equal(read.openedFriend([row],target),root);
+  read.syncChat(root,false,jobs,true,target);
+  assert.deepEqual(Array.from(jobs[0].chat.messages,m=>m.sender),["me","boss"]);
+  assert.equal(jobs[0].chat.intent,"invite");
+}
+
+{
+  const same=vm.runInNewContext(collect.slice(collect.indexOf("function samePreview"),collect.indexOf("let chatIndex"))+";samePreview",{TextEncoder});
+  const saved={hash:"a430d84680aabd0b",side:"boss",read:false};
+  const row=(text,unread=false)=>({querySelector:q=>q===".last-msg-text"?{innerText:text}:q.includes("unread")&&unread?{}:null});
+  assert.ok(same(row("hello"),saved));
+  assert.ok(!same(row("hello"),undefined));
+  assert.ok(!same(row("hello",true),saved));
+  assert.ok(!same(row("new reply"),saved));
+  assert.ok(!same(row("hello"),{...saved,side:"me"}));
+}
+
+{
+  const {hasUnread,bubbleText}=vm.runInNewContext(
+    collect.slice(collect.indexOf("function bubbleText"),collect.indexOf("function syncChat("))+
+    collect.slice(collect.indexOf("function hasUnread"),collect.indexOf("let chatIndex"))+
+    ";({hasUnread,bubbleText})");
+  assert.ok(hasUnread({matches:()=>false,querySelector:q=>q.includes(".red-dot")?{}:null}));
+  assert.ok(hasUnread({matches:()=>true}));
+  assert.equal(hasUnread({querySelectorAll:()=>[{closest:()=>({})}]}),false);
+  let label="";
+  const icon={alt:"😊",querySelector:()=>null,replaceWith:s=>label=s};
+  const copy={querySelectorAll:q=>q==="br"?[]:[icon],get textContent(){return "早"+label+"！"}};
+  const result=bubbleText({innerText:"早！",querySelector:()=>null,cloneNode:()=>copy});
+  assert.equal(result.text,"早😊！");
+  assert.equal(result.legacy,"早！");
+}
