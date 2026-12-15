@@ -60,12 +60,43 @@ pub fn initialize(dir: &Path) -> Result<PathBuf> {
     Ok(path)
 }
 
+// A brand fragment alone is not proof of corruption (e.g. JBoss).
+// Require a corresponding original skill on this same job before removing a variant.
+pub fn dedup_skill_tags(db: &Connection, job: Option<i64>) -> rusqlite::Result<()> {
+    let filter = if job.is_some() { "t.job_id=?1 AND" } else { "" };
+    let sql = format!("SELECT t.job_id,t.tag FROM job_tags t JOIN jobs j ON j.id=t.job_id
+        WHERE {filter} j.platform='boss' AND
+        (t.tag LIKE '%boss%' OR t.tag LIKE '%直聘%' OR t.tag LIKE '%kanzhun%')");
+    let mut query = db.prepare_cached(&sql)?;
+    let rows = query.query_map(rusqlite::params_from_iter(job), |r| {
+        Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?))
+    })?.collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut remove = db.prepare_cached("DELETE FROM job_tags WHERE job_id=?1 AND tag=?2
+        AND EXISTS(SELECT 1 FROM job_tags WHERE job_id=?1 AND tag=?3)")?;
+    for (id, tag) in rows {
+        let mut skill = tag.to_ascii_lowercase();
+        for marker in ["来自boss直聘", "boss直聘", "kanzhun", "直聘", "boss"] {
+            skill = skill.replace(marker, "");
+        }
+        let skill = skill.trim();
+        if skill.is_empty() || !skill.chars().any(|c| ('一'..='鿿').contains(&c)) {
+            continue;
+        }
+        remove.execute(params![id,tag,skill])?;
+    }
+    Ok(())
+}
+
 fn recover(tx: &rusqlite::Transaction<'_>) -> Result<()> {
     agent::salary(tx, None)?;
+    dedup_skill_tags(tx, None)?;
     agent::fts::upgrade(tx)?;
     agent::trace::upgrade(tx)?;
     tx.execute_batch("UPDATE delivery_queue SET authorized_until=0 WHERE authorized_until!=0 AND id NOT IN (SELECT task FROM batch_tasks);
         UPDATE delivery_queue SET state='review',result_detail='应用重启，请核实发送结果' WHERE state='sending';")?;
+    crate::conversations::repair_thread_refs(tx)?;
+    crate::conversations::bind_pending(tx)?;
+    crate::conversations::reconcile(tx, None)?;
     Ok(())
 }
 
@@ -213,4 +244,30 @@ fn failed_import_is_not_published() {
             .unwrap(),
         1
     );
+}
+
+#[test]
+fn skill_variants_require_an_original_on_the_same_job() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = App { path: initialize(dir.path()).unwrap(), key: String::new() };
+    let db = Connection::open(&app.path).unwrap();
+    db.execute_batch("INSERT INTO jobs(job_key,title,company,url) VALUES('a','A','C',''),('b','B','D','');
+        INSERT INTO job_tags VALUES(1,'风险'),(1,'风BOSS直聘险'),(1,'风直聘险'),
+        (1,'效boss能'),(1,'JBoss'),(1,'BOSS直聘运营'),(2,'效能');").unwrap();
+    drop(db);
+    let copy = tempfile::tempdir().unwrap();
+    std::fs::copy(&app.path,copy.path().join("applyst.db")).unwrap();
+    let app = App { path: initialize(copy.path()).unwrap(), key: String::new() };
+    let tags = || crate::run(&app,"job_detail",json!({"id":1})).unwrap()["tags"].clone();
+    assert_eq!(tags().as_array().unwrap().len(),4);
+    assert!(tags().as_array().unwrap().contains(&json!("效boss能")));
+    for _ in 0..2 {
+        crate::run(&app,"jobs",json!([{"key":"a","title":"A","tags":["效能","风Boss险","风来自BOSS直聘险","风kanzhun险"]}])).unwrap();
+    }
+    let result=tags();
+    let tags=result.as_array().unwrap();
+    assert_eq!(tags.len(),4);
+    for expected in ["风险","效能","JBoss","BOSS直聘运营"] {
+        assert!(tags.contains(&json!(expected)));
+    }
 }

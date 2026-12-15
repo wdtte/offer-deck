@@ -85,6 +85,7 @@ window.addEventListener("message", (e) => {
     e.data?.type === "jobdesk" &&
     Array.isArray(e.data.jobs)
   ) {
+    if (/^\/web\/geek\/(chat|recommend)\/?$/.test(location.pathname)) return;
     syncContacts(e.data.jobs);
     if (location.pathname.startsWith("/web/geek/job") && onSearchPage()) leftRecommendations = true;
     if (location.pathname.startsWith("/web/geek/job"))
@@ -98,7 +99,8 @@ function skillTags(root) {
   const nodes = root.querySelectorAll(
     ".job-keyword-list li,.job-keyword-list > span,.job-detail-section .job-tags > *, .job-sec .job-tags > *, .job-detail .job-tags > *, .job-card-footer .tag-list > *, .job-card-footer .tags > *, .job-card-box .job-tags > *"
   );
-  return [...new Set(Array.from(nodes, node=>node.textContent.trim()).filter(Boolean))];
+  // textContent also includes hidden branding embedded between the skill characters.
+  return [...new Set(Array.from(nodes, node=>(node.innerText ?? node.textContent).trim()).filter(Boolean))];
 }
 const experience = (root) =>
   [
@@ -267,6 +269,18 @@ function bubbleText(content) {
   copy.querySelectorAll("br").forEach(br=>br.replaceWith("\n"));
   return {text:copy.textContent.trim(),legacy};
 }
+function recordText(node) {
+  if(node.querySelector(".job-card,.recommend-card,.resume-card,.image-message,.file-card,.system-message")) return;
+  const paragraphs=Array.from(node.querySelectorAll?.(".message-content .text p") || []);
+  if(paragraphs.length) {
+    const parts=paragraphs.map(bubbleText);
+    const text=parts.map(p=>p.text || "").join("\n").trim();
+    const legacy=parts.length>1 ? parts[0].text : parts[0].legacy;
+    return {text,legacy};
+  }
+  const content=node.querySelector(".message-content .text p .text-content,.message-content .text,.message-content .text-content,.message-content .message-text,.message-bubble .content");
+  if(content) return bubbleText(content);
+}
 function syncChat(root, list=false, batch=[], manual=false, verified) {
   const owner=verified || chatIdentity(root);
   if(!owner) return;
@@ -276,7 +290,7 @@ function syncChat(root, list=false, batch=[], manual=false, verified) {
   const nodes = list ? [root.querySelector(".last-message,.last-msg,.push-text,.msg-preview,[data-last-message]")].filter(Boolean)
     : root.querySelectorAll(mine+","+other);
   const chat = {};
-  const messages=[];
+  const messages=[], seenBubbles=new Set(), repetitions=new Map();
   let activity, last, outgoing=false;
   for (const node of nodes) {
     if (node.matches(".sending,.failed,.send-fail,.error,.system,.notice,.auto-reply,[data-status='failed'],[data-status='sending']") || node.dataset?.messageType==="system" ||
@@ -294,20 +308,26 @@ function syncChat(root, list=false, batch=[], manual=false, verified) {
     if (self === peer) continue;
     // BOSS renders non-message recommendation cards as item-friend too.
     const isRecord=!list && node.closest?.(".chat-record .im-list");
-    const bubble=isRecord ? node.querySelector(".message-content .text p .text-content") ||
-      node.querySelector(".message-content .text p img,.message-content .text p .emoji") : null;
-    if(isRecord && !bubble) continue;
+    const bubble=isRecord ? recordText(node) : null;
+    if(isRecord && !bubble?.text) continue;
+    const container=node.querySelector(".message-content") || node;
+    if(seenBubbles.has(container)) continue;
+    seenBubbles.add(container);
     const at = chatTime(node) || (list ? chatTime(root) : 0);
     const side = self ? "me" : "boss";
     if (!last && (root.dataset.historyComplete==="true" || node.dataset?.firstMessage==="true")) chat.first=side;
     // List snippets can be truncated. Only store actual conversation bubbles.
     if (!list && !node.querySelector(".resume-card,.image-message,.file-card,.system-message")) {
-      const content=bubble || node.querySelector(".text,.message-text,.text-content,.message-content,.text-message,.message-bubble .content");
-      const {text,legacy}=bubbleText(bubble?.closest?.("p") || content);
-      if (text) messages.push({
-        sender:side, at, text:Array.from(text).slice(0,2000).join(""),legacy,
-        key:(node.dataset?.messageId || node.dataset?.msgId || "").slice(0,128)
-      });
+      const {text,legacy}=bubble || bubbleText(node.querySelector(".text,.message-text,.text-content,.message-content,.text-message,.message-bubble .content"));
+      if(text) {
+        const key=(node.dataset?.messageId || node.dataset?.msgId || "").slice(0,128);
+        const body=Array.from(text).slice(0,2000).join("");
+        const identity=JSON.stringify([side,at,body]);
+        const occurrence=key ? 1 : (repetitions.get(identity)||0)+1;
+        if(!key) repetitions.set(identity,occurrence);
+        messages.push({sender:side,at,text:body,key,legacy:legacy!==body ? legacy : undefined,
+          occurrence:occurrence>1 ? occurrence : undefined});
+      }
     }
     last=side;
     chat.at=at;
@@ -321,21 +341,26 @@ function syncChat(root, list=false, batch=[], manual=false, verified) {
     } else {
       if (outgoing) chat.replied=true;
       chat.peer=at;
-      const content=bubble || node.querySelector(".text,.message-text,.text-content,.message-content,.text-message,.message-bubble .content") || node;
-      chat.intent=classifyReply(content.innerText);
+      const content=node.querySelector(".text,.message-text,.text-content,.message-content,.text-message,.message-bubble .content") || node;
+      chat.intent=classifyReply(bubble?.text || content.innerText);
     }
   }
   if (!activity) return;
   const job={key:id,boss,activity};
   if (last) job.chat={...chat,last};
-  if (last && messages.length) job.chat.messages=messages;
+  else if (typeof location!=="undefined" && location.pathname?.startsWith("/web/geek/chat")) return;
+  if (last && messages.length) {
+    // A separate short bubble can legitimately equal an older first-paragraph extraction.
+    for(const m of messages) if(m.legacy && !m.key && repetitions.has(JSON.stringify([m.sender,m.at,m.legacy]))) delete m.legacy;
+    job.chat.messages=messages;
+  }
   const identity=JSON.stringify([id,boss,list]);
   const stamp=JSON.stringify(job);
   if (!manual && observedChats.get(identity)===stamp) return;
   observedChats.set(identity,stamp);
   if (manual || list) batch.push(job);
   else if (messages.length) {
-    for (let i=0;i<messages.length;i+=50) {
+    for (let i=0;i===0 || i+1<messages.length;i+=49) {
       chrome.runtime.sendMessage({jobs:[{...job,chat:{...job.chat,messages:messages.slice(i,i+50)}}]});
     }
   } else chrome.runtime.sendMessage({jobs:[job]});
@@ -375,6 +400,7 @@ function currentConversation() {
   }
 }
 function visibleContacts() {
+  if (/^\/web\/geek\/recommend\/?$/.test(location.pathname)) return;
   if (/^\/web\/geek\/chat\/?$/.test(location.pathname)) {
     const batch=[];
     for (const row of document.querySelectorAll(".user-list li,.chat-list li,.user-item,.chat-item,[data-conversation-id]")) {
@@ -384,6 +410,7 @@ function visibleContacts() {
   }
   const panelRoot=currentConversation();
   if(panelRoot) syncChat(panelRoot);
+  if (/^\/web\/geek\/chat\/?$/.test(location.pathname)) return;
   const contacts = [];
   for (const card of document.querySelectorAll(".job-card-wrapper,.job-card-wrap,.job-card-box,.job-card-container")) {
     const url = card.href || card.querySelector('a[href*="job_detail"]')?.href;
@@ -555,16 +582,20 @@ function detail(doc, url) {
 }
 function mergeDetailRecruiter(row, network) {
   if (!row?.key) return row;
+  if (row.recruiterName && row.recruiterName===row.company) delete row.recruiterName;
   for (const item of network) {
     if (item.key !== row.key || (row.boss && item.boss && row.boss !== item.boss)) continue;
     if (row.recruiterName && item.recruiterName && row.recruiterName !== item.recruiterName) continue;
+    if (item.title && row.title && item.title!==row.title) continue;
+    if (item.company && row.company && item.company!==row.company) continue;
     if (item.exchanged === true) {
       row.exchanged = true;
       row.contacted = true;
     }
     if (typeof item.contacted === "boolean" && row.contacted !== true)
       row.contacted = item.contacted;
-    for (const field of ["recruiterActivity", "recruiterName", "recruiterRole"]) {
+    for (const field of ["recruiterActivity", "recruiterName", "recruiterRole", "company", "description", "location", "experience", "salary"]) {
+      if (field==="recruiterName" && item[field] && item[field]===(row.company || item.company)) continue;
       if (!row[field] && typeof item[field] === "string") row[field] = item[field].trim();
     }
   }
@@ -601,17 +632,21 @@ function hasUnread(row) {
 let chatIndex;
 function indexChats(ticket,targets) {
   if(chatIndex?.ticket===ticket && ticket) return chatIndex;
-  const byBoss=new Map(), byName=new Map(), pending=new Set();
+  const byBoss=new Map(), byName=new Map(), pending=new Set(), missing=new Set();
   function add(map,key,t) {
     if(!map.has(key)) map.set(key,[]);
     map.get(key).push(t);
   }
   for(const t of targets) {
-    if(t.pendingRef) {pending.add(t.pendingRef);continue;}
+    if(t.pendingRef) {
+      pending.add(t.pendingRef);
+      if(t.missingBody) missing.add(t.pendingRef);
+      continue;
+    }
     add(byBoss,t.boss,t);
     if(t.name && t.company) add(byName,chatLabel(t.name),t);
   }
-  return chatIndex={ticket,byBoss,byName,pending};
+  return chatIndex={ticket,byBoss,byName,pending,missing};
 }
 function matchRows(rows,index) {
   const picks=new Map(),counts=new Map();
@@ -631,57 +666,269 @@ function matchRows(rows,index) {
   for(const [row,t] of picks) if(counts.get(t.key)>1) picks.delete(row);
   return picks;
 }
+// List dates are display hints only. Never use them as delivery receipts.
+function listTime(row,now=new Date()) {
+  const stamp=chatTime(row);
+  if(stamp) return {at:stamp};
+  const el=row.querySelector(".time,.time-box,.msg-time,.last-msg-time,.last-time,.update-time,.time-text,.time-label,.friend-time,time") ||
+    [...(row.querySelectorAll?.(".title-box span,.title-box div") || [])].find(e=>
+      !e.closest(".name-box") && !e.childElementCount && /^(?:\d{1,2}:\d\d|昨天|前天|\d{1,2}[-/]\d{1,2})$/.test(e.innerText?.trim()));
+  const label=(el?.innerText || el?.textContent || row.dataset?.time || "").trim();
+  const match=/^(?:(今天|昨天|前天|(?:周|星期)[一二三四五六日天]|(?:(\d{4})[-/.年])?(\d{1,2})[-/.月](\d{1,2})日?)\s*)?(?:(\d{1,2}):(\d{2}))?$/.exec(label);
+  if(!match || !label) return;
+  const [,day,y,m,d,h,min]=match;
+  const date=new Date(now);
+  if(m) {
+    date.setFullYear(Number(y || now.getFullYear()),+m-1,+d);
+    if(!y && date>now) date.setFullYear(date.getFullYear()-1);
+    if(date.getMonth()+1!==+m || date.getDate()!==+d) return;
+  } else if(day && day!=="今天") {
+    const weekday="日一二三四五六".indexOf(day.at(-1).replace("天","日"));
+    const ago=day==="昨天"?1:day==="前天"?2:(now.getDay()-weekday+7)%7 || 7;
+    date.setDate(date.getDate()-ago);
+  }
+  if(+h>23 || +min>59) return;
+  date.setHours(Number(h||0),Number(min||0),0,0);
+  if(date<=now && +date>1e12) return {at:+date,dateOnly:!h};
+}
+const chatRows=".user-list-content li,.user-list li,.chat-list li,.user-list-content .user-item,.chat-list .chat-item,[data-conversation-id],[data-session-id],.user-list-content .friend-content";
+function mountedRows() {
+  const nodes=[...document.querySelectorAll(chatRows)].filter(row=>row.getClientRects().length &&
+    !row.closest(".chat-record,.im-list,.job-card-wrapper") &&
+    (row.matches(".friend-content") || row.querySelector(".friend-content,.last-msg,.last-message,.msg-preview,[data-last-message]") ||
+      row.dataset.conversationId || row.dataset.sessionId));
+  const roots=new Set(nodes);
+  return nodes.filter(row=>{
+    for(let parent=row.parentElement;parent;parent=parent.parentElement) if(roots.has(parent)) return false;
+    return true;
+  });
+}
 function listedThread(row) {
-  if(!row.matches(".user-list-content li,[data-conversation-id]")) return;
-  const label=row.querySelector(".name-box");
-  const name=label?.querySelector(".name-text")?.innerText?.trim();
+  if(!row.matches(chatRows)) return;
+  const label=row.querySelector(".name-box") || row.querySelector(".title-box") || row;
+  const name=label.querySelector(".name-text,.friend-name,.user-name,.nickname,.user-name-text")?.innerText?.trim() || row.dataset.name;
   if(!name) return;
-  const [company="",role=""]=[...label.querySelectorAll("span:not(.name-text)")].map(e=>e.innerText.trim()).filter(Boolean);
-  const owner=chatEvidence(row) || {};
+  const parts=[...label.querySelectorAll("span:not(.name-text)")]
+    .filter(el=>!el.querySelector(".name-text,.friend-name,.user-name,.nickname,span"))
+    .map(el=>el.innerText.trim()).filter(value=>value && value!==name);
+  const company=row.dataset.company || label.querySelector(".company-name,.company-text")?.innerText?.trim() || parts[0] || "";
+  const role=label.querySelector(".job-title,.position-text")?.innerText?.trim() || parts.find(part=>part!==company) || "";
+  const owner=chatEvidence(row);
+  if(!owner) return;
   const image=row.querySelector(".figure img,.avatar img,img.avatar");
   const avatar=image?.currentSrc || image?.src || "";
-  const ref=row.dataset.conversationId || owner.boss || JSON.stringify([name,company,role,avatar.split("?")[0]]);
-  return {ref,name,company,role,avatar,boss:owner.boss,jobKey:owner.key,
-    preview:row.querySelector(".last-msg-text")?.innerText?.trim().slice(0,90),unread:hasUnread(row)};
+  const inner=row.querySelector("[data-conversation-id],[data-session-id]");
+  const ref=row.dataset.conversationId || row.dataset.sessionId || inner?.dataset.conversationId || inner?.dataset.sessionId ||
+    owner.boss || JSON.stringify([name,company,role,avatar.split("?")[0]]);
+  return {ref,name,company,role,avatar,listTime:listTime(row),boss:owner.boss,jobKey:owner.key,
+    preview:(row.querySelector(".last-msg-text,.last-message,.msg-preview,[data-last-message],.last-msg .text,.push-text,.msg-text")?.innerText || row.dataset.lastMessage)?.trim().slice(0,90),unread:hasUnread(row)};
 }
-function readListed(rows,thread) {
-  const selected=rows.filter(row=>row.querySelector(".friend-content.selected,.friend-content.active") &&
-    listedThread(row)?.ref===thread.ref);
-  if(selected.length!==1 || hasUnread(selected[0])) return;
+function selectedFriend(row) {
+  return row.matches(".active,.selected,.cur,[aria-selected=true]") ||
+    !!row.querySelector(".friend-content.selected,.friend-content.active,.friend-content-warp.active");
+}
+// Scroll only a verified conversation history, never the contacts list or the document.
+function olderMessages(panel, chat, previousHeight) {
+  if(!chat?.messages?.length || chat.first || previousHeight==null) return;
+  const list=panel.querySelector(".chat-record .im-list");
+  const record=list?.closest?.(".chat-record");
+  if(!record || !panel.contains(record)) return;
+  for(let node=list; node && record.contains(node); node=node.parentElement) {
+    if(node.clientHeight && node.scrollHeight>node.clientHeight &&
+        /auto|scroll|overlay/.test(getComputedStyle(node).overflowY)) {
+      const height=node.scrollHeight;
+      if(height>previousHeight && node.scrollTop>0) node.scrollTop=0;
+      return height;
+    }
+  }
+}
+function readListed(rows,thread,openPosition=false,previousHeight) {
+  const selected=rows.filter(selectedFriend);
+  if(selected.length!==1 || hasUnread(selected[0]) || listedThread(selected[0])?.ref!==thread.ref) return;
   for(const panel of document.querySelectorAll(".chat-conversation,.chat-window,.chat-content,.chat-box,.chat-wrap,.chat-dialog")) {
     if(!panel.getClientRects().length || panel.querySelector(".user-list-content") || !panel.querySelector(".chat-record .im-list")) continue;
     const header=panel.querySelector(".name-content .name-text");
     if(!header || chatLabel(header.innerText)!==chatLabel(thread.name)) continue;
-    const owner=chatEvidence(panel) || {};
+    const owner=chatEvidence(panel);
+    if(!owner) continue;
     if(thread.boss && owner.boss && thread.boss!==owner.boss) continue;
     if(thread.jobKey && owner.key && thread.jobKey!==owner.key) continue;
-    const position=panel.querySelector(".chat-position-content .position-name");
+    const position=panel.querySelector(".chat-position-content .position-name,.chat-position-content .job-name,.chat-position-content .job-title");
     const title=position?.innerText?.trim();
-    const jobKey=key(position?.closest("a")?.href) || thread.jobKey || owner.key;
+    const card=position?.closest(".chat-position-content");
+    const link=position?.closest("a") || card?.querySelector('a[href*="/job_detail/"]');
+    if(openPosition) {
+      if(!title || title!==thread.title || !card || link || !/查看职位|查看岗位/.test(card.innerText) ||
+        panel.querySelectorAll(".chat-position-content").length!==1 ||
+        card.querySelectorAll(".position-name,.job-name,.job-title").length!==1 ||
+        !position.getClientRects().length || position.closest("button,form,.btn-startchat,.op-btn-chat") ||
+        position.querySelector("button,a,input,.btn-startchat,.op-btn-chat") || hasUnread(selected[0])) return;
+      position.click();
+      return true;
+    }
+    const cardKey=key(link?.href);
+    if(cardKey && [thread.jobKey,owner.key].some(k=>k && k!==cardKey)) continue;
+    const jobKey=cardKey || thread.jobKey || owner.key;
     const batch=[];
     syncChat(panel,false,batch,true,{key:jobKey,boss:owner.boss || thread.boss});
-    return {...thread,jobKey,title,boss:owner.boss || thread.boss,chat:batch[0]?.chat};
+    const chat=batch[0]?.chat;
+    const current=listedThread(selected[0]);
+    return {...thread,preview:current?.preview || thread.preview,listTime:current?.listTime || thread.listTime,jobKey,title,boss:owner.boss || thread.boss,chat,
+      historyHeight:olderMessages(panel,chat,previousHeight)};
   }
 }
+// Persist list entries even when opening the panel is unsafe or yields no bubbles.
+const recentRows=new Map();
+function changedRows(rows,cache) {
+  const changes=[];
+  for(const row of rows) {
+    const thread=listedThread(row);
+    if(!thread || thread.ref.length>4096) continue;
+    const stamp=JSON.stringify(thread);
+    if(cache.get(thread.ref)===stamp) continue;
+    cache.set(thread.ref,stamp);
+    changes.push({chatRow:thread});
+  }
+  return changes;
+}
+function listenForMessages() {
+  let scheduled=false, lastOpened="";
+  function flush() {
+    scheduled=false;
+    if(!chrome.runtime?.id || !/^\/web\/geek\/chat\/?$/.test(location.pathname)) return;
+    if(/登录|验证|访问受限/.test(document.title) || visiblePrompt(".login-dialog,.verify-wrap,.security-check")) return;
+    const rows=mountedRows();
+    const updates=changedRows(rows,recentRows);
+    for(let i=0;i<updates.length;i+=50) {
+      chrome.runtime.sendMessage({jobs:updates.slice(i,i+50)}).catch(()=>recentRows.clear());
+    }
+    const selected=rows.filter(selectedFriend);
+    if(selected.length===1 && !hasUnread(selected[0])) {
+      const row=listedThread(selected[0]);
+      const thread=row && readListed(rows,row);
+      if(thread?.chat?.messages?.length) {
+        const stamp=JSON.stringify([thread.ref,thread.jobKey,thread.boss,thread.title,thread.chat]);
+        if(stamp===lastOpened) return;
+        lastOpened=stamp;
+        const messages=thread.chat.messages;
+        for(let i=0;i===0 || i+1<messages.length;i+=49) {
+          const chat={...thread.chat,messages:messages.slice(i,i+50)};
+          chrome.runtime.sendMessage({jobs:[{chatThread:{...thread,chat}}]}).catch(()=>{lastOpened="";});
+        }
+        return;
+      }
+    }
+    lastOpened="";
+    const panel=currentConversation();
+    if(panel) syncChat(panel);
+  }
+  const schedule=()=>{
+    if(scheduled || !location.pathname.startsWith("/web/geek/chat")) return;
+    scheduled=true;
+    setTimeout(flush,200);
+  };
+  new MutationObserver(schedule).observe(document,{subtree:true,childList:true,characterData:true,
+    attributes:true,attributeFilter:["class","data-unread","data-unread-count","data-conversation-id","data-session-id","data-last-message"]});
+  document.addEventListener("visibilitychange",schedule);
+
+  schedule();
+  return schedule;
+}
+// End markers can be an unclassed sibling of the list, below its last contact.
+function chatListEnded(pane,list,last) {
+  const markers=new Set(list.querySelectorAll(".no-more,.load-end,.list-end,.empty"));
+  for(let node=last || list;node && node!==pane;node=node.parentElement) {
+    if(node.nextElementSibling) markers.add(node.nextElementSibling);
+    if(node.parentElement?.lastElementChild) markers.add(node.parentElement.lastElementChild);
+  }
+  if(pane.lastElementChild) markers.add(pane.lastElementChild);
+  if(!markers.size) return false;
+  const bounds=pane.getBoundingClientRect();
+  for(const el of markers) {
+    if(el===last || (last && el.contains(last)) || el.closest(".friend-content,.last-msg,.msg-preview") ||
+       !el.getClientRects().length || getComputedStyle(el).visibility==="hidden") continue;
+    const rect=el.getBoundingClientRect();
+    if(rect.bottom<=bounds.top || rect.top>=bounds.bottom) continue;
+    if(/^(?:没有更多(?:了|消息|会话)?|已到底(?:了)?|暂无会话|暂无消息)[。.!！…]*$/.test(el.innerText?.replace(/\s/g,""))) return true;
+  }
+  return false;
+}
 const chatTail={label:"",revision:0};
+let scanRows=new Map();
 function visiblePrompt(selector) {
   return [...document.querySelectorAll(selector)].some(el =>
     el.getClientRects().length && getComputedStyle(el).visibility === "visible");
 }
+function detailLoginSignal() {
+  // Job titles can themselves contain 登录. Check the page title as a whole.
+  if (/^(?:BOSS直聘[\s_-]*)?(?:请先|请|扫码|账号|用户|手机)?登录(?:注册|\/注册)?(?:$|[\s_\-·|])/i.test(document.title.trim()))
+    return "title";
+  const visible = el => {
+    if (!el.getClientRects().length || getComputedStyle(el).visibility !== "visible") return false;
+    if (el.checkVisibility && !el.checkVisibility({checkOpacity:true})) return false;
+    const rect=el.getBoundingClientRect();
+    return rect.width>0 && rect.height>0;
+  };
+  if ([...document.querySelectorAll(".login-dialog")].some(visible)) return "dialog";
+  // A standalone navigation link to sign in is not a modal or a login form.
+  if ([...document.querySelectorAll(".login-register-box")].some(el =>
+    visible(el) && (el.closest("[role=dialog],.dialog-wrap,.login-dialog") ||
+      [...el.querySelectorAll("input,iframe,canvas,.qrcode,.qr-code")].some(visible)))) return "form";
+}
 chrome.runtime.onMessage.addListener((m, sender, reply) => {
+  if (m.checkDetailLogin) return reply({checked:true,signal:detailLoginSignal()});
   if (!m.scan && !m.renderedDetail && !m.collectMessages) return;
   if (/安全验证|访问验证|验证码|访问受限|访问过于频繁/.test(document.title) ||
       visiblePrompt("iframe[src*='captcha'],.verify-wrap,.security-check"))
     return reply({blocked:true, diagnostic:{reason:"verify"}});
-  if (/登录/.test(document.title) || visiblePrompt(".login-dialog, .login-register-box"))
+  if (m.renderedDetail) {
+    const signal=detailLoginSignal();
+    if (signal) return reply({blocked:true, diagnostic:{reason:"login",signal}});
+  } else if (/登录/.test(document.title) || visiblePrompt(".login-dialog, .login-register-box"))
     return reply({blocked:true, diagnostic:{reason:"login"}});
   if (m.collectMessages) {
     if (!/^\/web\/geek\/chat\/?$/.test(location.pathname)) return reply({blocked:true});
-    const jobs=[], unchanged=[], unread=[];
-    const rows=[...document.querySelectorAll(".user-list-content li,.user-list li,.chat-list li,[data-conversation-id]")].filter(r=>r.getClientRects().length);
+    const jobs=[], unchanged=[], unread=[], times=[];
+    const rows=mountedRows();
     if (visiblePrompt(".toast,.tip-text,[role=alert],.dialog-wrap") &&
         [...document.querySelectorAll(".toast,.tip-text,[role=alert],.dialog-wrap")].some(el=>el.getClientRects().length && /频繁|访问受限|请稍后再试|验证码/.test(el.innerText))) return reply({blocked:true});
-    if(m.thread) return reply({jobs,thread:readListed(rows,m.thread)});
+    if(m.findMissing || m.clearLookup) {
+      if(!m.ticket || chatIndex?.ticket!==m.ticket) return reply({jobs});
+      const list=document.querySelector(".user-list-content,.user-list,.chat-list");
+      let root=list, input;
+      // Only use an empty search control within the conversation sidebar.
+      for(let i=0;root && root!==document.body && i<5;i++,root=root.parentElement) {
+        if(root.querySelector(".chat-record,.chat-input,[contenteditable=true]")) break;
+        const fields=[...root.querySelectorAll('input[placeholder*="搜索"],input[placeholder*="查找"]')]
+          .filter(el=>el.getClientRects().length && !el.disabled && !el.readOnly &&
+            !el.closest("form,.chat-record,.chat-input") && ["text","search"].includes(el.type));
+        if(fields.length===1) {input=fields[0];break;}
+      }
+      if(!input || input.value!==(chatIndex.query||"")) return reply({jobs});
+      const query=m.clearLookup?"":m.findMissing;
+      if(typeof query!=="string" || query.length>80) return reply({jobs});
+      chatIndex.query=query;
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,"value").set.call(input,query);
+      input.dispatchEvent(new Event("input",{bubbles:true}));
+      return reply({jobs,lookup:true});
+    }
+    if(m.lookupRefs) {
+      if(!m.ticket || chatIndex?.ticket!==m.ticket || !chatIndex.query) return reply({jobs});
+      const wanted=new Set(m.lookupRefs);
+      const hits=rows.map(row=>[row,listedThread(row)]).filter(([,t])=>t && wanted.has(t.ref) &&
+        t.company===chatIndex.query && !t.unread && chatIndex.missing.has(t.ref));
+      for(const [row,t] of hits) {
+        if(hits.filter(([,h])=>h.ref===t.ref).length!==1) continue;
+        const body=row.querySelector(".friend-content") || row;
+        if(!row.isConnected || !row.contains(body) || body.closest("a,button,input,form,.job-card-wrapper,.job-op") ||
+          row.querySelector(".btn-startchat,.op-btn-chat") || hasUnread(row) || listedThread(row)?.ref!==t.ref) continue;
+        body.click();
+        return reply({jobs,thread:t});
+      }
+      return reply({jobs});
+    }
+    if(m.openPosition) return reply({jobs,clicked:!!readListed(rows,m.openPosition,true)});
+    if(m.thread) return reply({jobs,thread:readListed(rows,m.thread,false,m.historyHeight)});
     if(m.target) {
       const panel=currentConversation();
       const owner=panel && chatIdentity(panel);
@@ -694,70 +941,127 @@ chrome.runtime.onMessage.addListener((m, sender, reply) => {
       }
       const opened=hits.length===1 && hits[0].opened;
       if(opened) syncChat(opened,false,jobs,true,hits[0].t);
-      return reply({jobs,rows:rows.length,panel:!!opened});
+      if(!jobs[0]?.chat?.messages?.length && m.fallback) {
+        // Preserve verified text under its conversation ref even without a position card.
+        const thread=readListed(rows,m.fallback,false,m.historyHeight);
+        if(thread?.chat?.messages?.length) return reply({jobs,thread});
+      }
+      return reply({jobs,rows:rows.length,panel:!!opened,
+        historyHeight:opened ? olderMessages(opened,jobs[0]?.chat,m.historyHeight) : undefined});
     }
-    if(!m.reset && (Array.isArray(m.targets) || (m.ticket && chatIndex?.ticket===m.ticket))) {
+    let snapshots;
+    if(!m.probe && !m.reset && (Array.isArray(m.targets) || (m.ticket && chatIndex?.ticket===m.ticket))) {
+      if(chatIndex?.ticket!==m.ticket) {scanRows=new Map();indexChats(m.ticket,m.targets);}
+      snapshots=changedRows(rows,scanRows);
+      if(!m.listOnly && snapshots.length) return reply({jobs,snapshots,seen:scanRows.size});
+    }
+    // Save one newly discovered read chat per screen while indexing the list.
+    const early=m.listOnly && m.sample && snapshots?.length
+      ? new Set(snapshots.filter(v=>!v.chatRow.unread).map(v=>v.chatRow.ref)) : null;
+    if(!m.probe && !m.reset && (!m.listOnly || early?.size) && m.ticket && chatIndex?.ticket===m.ticket) {
       const picks=matchRows(rows,indexChats(m.ticket,m.targets));
       const done=new Set(m.done);
       if(m.allThreads) {
         for(const row of rows) {
           const existing=picks.get(row);
           const thread=listedThread(row);
-          if(existing && !existing.choices && !chatIndex.pending.has(thread?.ref)) continue;
+          if(!m.deep && existing && !existing.choices && !chatIndex.pending.has(thread?.ref)) continue;
+          if(m.deep && !thread) picks.delete(row);
           if(thread) picks.set(row,{key:"list:"+thread.ref,thread});
         }
       }
-      for(const [row,target] of picks) {
+      const priority=([,target])=>chatIndex.missing.has(target.thread?.ref) ? 0 : 1;
+      const ordered=m.allThreads && chatIndex.missing.size
+        ? [...picks].sort((a,b)=>priority(a)-priority(b)) : picks;
+      for(const [row,target] of ordered) {
         if(done.has(target.key)) continue;
-        if(hasUnread(row)) {
-          if(target.thread) return reply({jobs,unchanged,unread,selected:target.key,thread:{...target.thread,unread:true}});
+        if(early && (!early.has(listedThread(row)?.ref) || hasUnread(row))) continue;
+        if(!target.thread && !target.choices) {
+          const time=listTime(row);
+          if(time) times.push({key:target.key,boss:target.boss,...time});
+        }
+        if(!m.deep && hasUnread(row)) {
+          if(target.thread) return reply({jobs,unchanged,unread,times,selected:target.key,thread:{...target.thread,unread:true}});
           if(!target.choices) unread.push(target.key);
           continue;
         }
-        if(samePreview(row,target.saved)) {
+        if(!m.allThreads && samePreview(row,target.saved)) {
           unchanged.push(target.key);
           continue;
         }
         const body=row.querySelector(".friend-content") || row;
         if(row.matches("button,a,input") || row.closest(".job-card-wrapper,.job-op,form") ||
            row.querySelector(".btn-startchat,.op-btn-chat") || body.closest("button,a,input")) continue;
-        row.scrollIntoView({block:"nearest"});
         const image=body.querySelector(".figure img.image-circle,.figure img,.avatar img,img.avatar");
         const avatar=image?.currentSrc || image?.src;
         if(!row.isConnected || !row.contains(body)) continue;
-        if(hasUnread(row)) {
-          if(target.thread) return reply({jobs,unchanged,unread,selected:target.key,thread:{...target.thread,unread:true}});
+        if(!m.deep && hasUnread(row)) {
+          if(target.thread) return reply({jobs,unchanged,unread,times,selected:target.key,thread:{...target.thread,unread:true}});
           if(!target.choices) unread.push(target.key);
           continue;
         }
+        if(m.deep) {
+          if(!m.allThreads || m.listOnly || !target.thread || listedThread(row)?.ref!==target.thread.ref) continue;
+          // Read only once the page itself clears the badge and confirms the selected identity.
+          target.thread={...target.thread,unread:false};
+        }
         body.click();
-        return reply({jobs,unchanged,unread,rows:rows.length,selected:target.key,thread:target.thread,choices:target.choices?.map(t=>t.key),
+        return reply({jobs,unchanged,unread,times,snapshots,seen:scanRows.size,rows:rows.length,selected:target.key,thread:target.thread,fallback:m.allThreads && !target.thread ? listedThread(row) : undefined,choices:target.choices?.map(t=>t.key),
           avatar:avatar?.startsWith("https://") && avatar.length<=2048 ? avatar : undefined});
       }
     }
-    const list=document.querySelector(".user-list-content") || rows.at(-1)?.parentElement;
-    let pane=rows.at(-1)?.parentElement || list;
+    const last=rows.at(-1);
+    const list=last?.closest(".user-list-content,.user-list,.chat-list") || last?.parentElement || document.querySelector(".user-list-content,.user-list,.chat-list");
+    let pane=last?.parentElement || list;
+    let fallback;
     while(pane && pane!==document.body) {
+      if(pane.clientHeight>0 && pane.scrollHeight>pane.clientHeight && getComputedStyle(pane).overflowY==="hidden") fallback??=pane;
       if(pane.clientHeight>0 && pane.scrollHeight>pane.clientHeight &&
           /auto|scroll|overlay/.test(getComputedStyle(pane).overflowY)) break;
       pane=pane.parentElement;
     }
-    if(!pane || pane===document.body) pane=list;
-    if(!pane) return reply({safeUnread:true,allThreads:true,jobs,unread,rows:0,loading:true});
+    if(!pane || pane===document.body) pane=fallback || list;
+    if(!pane?.clientHeight) return reply({safeUnread:true,allThreads:true,twoPass:true,backfillUp:true,deepCapable:true,rescan:true,lookupCapable:true,jobs,unread,rows:0,loading:true,snapshots,seen:scanRows.size});
     const height=pane.scrollHeight;
-    const bottom=pane.scrollTop+pane.clientHeight>=height-2;
-    const last=rows.at(-1);
-    const label=last?.querySelector(".name-box,.title-box")?.innerText || "";
+    const position=pane.scrollTop;
+    const end=!m.reset && !m.returning && chatListEnded(pane,list,last);
+    const bottom=end || position+pane.clientHeight>=height-2;
+    const top=position<=1;
+    const label=last && (listedThread(last)?.ref || last.querySelector(".name-box,.title-box")?.innerText) || "";
     // Keep the last visible identity in this document, only report its revision.
     if(label!==chatTail.label) {
       chatTail.label=label;
       chatTail.revision++;
     }
-    const loading=!!list?.querySelector(".loading:not([hidden]),[aria-busy=true],.loading-more")?.getClientRects().length;
-    if(m.reset) pane.scrollTop=0;
-    else if(!bottom) pane.scrollTop+=Math.max(1,pane.clientHeight*0.8);
-    else if(last && !loading) last.scrollIntoView({block:"end",inline:"nearest"});
-    return reply({safeUnread:true,allThreads:true,jobs,unchanged,unread,rows:rows.length,position:pane.scrollTop,height,bottom,loading,tail:chatTail.revision});
+    const loading=!end && !m.returning && !!list?.querySelector(".loading:not([hidden]),[aria-busy=true],.loading-more")?.getClientRects().length;
+    const total=Number(list.getAttribute("aria-rowcount") || last?.getAttribute("aria-setsize") || list.dataset.total);
+    // Never pull the last row into view. Its footer would disappear and trigger another scroll.
+    if(m.probe) {
+      if(!end && !loading && bottom && position>1 && chatIndex?.ticket===m.ticket)
+        pane.scrollTop=Math.max(0,position-pane.clientHeight*0.8);
+    } else if(m.reset) {
+      if(position>0) pane.scrollTop=0;
+    } else if(!m.hold && !loading) {
+      const step=Math.max(1,pane.clientHeight*(m.rescan ? 0.45 : 0.8));
+      if(m.returning) {
+        if(!top) pane.scrollTop=Math.max(0,position-step);
+      } else if(!bottom) {
+        const dest=Math.min(height-pane.clientHeight,position+step);
+        pane.scrollTop=dest;
+      } else if(m.rescan && !end && last && pane.contains?.(last)) {
+        // Only ask the contacts scroller to load more. Never click a conversation here.
+        const more=pane.querySelector(".load-more,.btn-load-more,.more-friends,[data-load-more]");
+        if(more && more.getClientRects().length && !more.closest("li,.friend-content,a,form,.chat-record") &&
+           !more.matches(":disabled,[aria-disabled=true]") &&
+           /^(?:点击)?(?:加载更多|查看更多)(?:联系人|会话|沟通记录)?$/.test(more.innerText.trim()) &&
+           !chatIndex.requestedMore?.has(more)) {
+          (chatIndex.requestedMore??=new WeakSet()).add(more);
+          more.click();
+        }
+      }
+    }
+    return reply({safeUnread:true,allThreads:true,twoPass:true,backfillUp:true,deepCapable:true,rescan:true,lookupCapable:true,jobs,unchanged,unread,times,rows:rows.length,
+      snapshots,seen:scanRows.size,total:total>0?total:undefined,end,top,position,height,viewport:pane.clientHeight,bottom,loading,tail:chatTail.revision});
   }
   if (m.scan) {
     if (!/^\/web\/geek\/jobs?\/?$/.test(location.pathname))
@@ -775,7 +1079,8 @@ chrome.runtime.onMessage.addListener((m, sender, reply) => {
   }
   if (!key(location.href) || key(location.href) !== key(m.renderedDetail))
     return reply({blocked:true, diagnostic:{reason:"redirect"}});
-  reply(mergeDetailRecruiter(detail(document, location.href), [...pendingPage].reverse()));
+  const result=mergeDetailRecruiter(detail(document, location.href), [...pendingPage].reverse());
+  reply(result);
 });
 if (key(location.pathname)) {
   // A manual greeting may finish between polls, or after switching back to the app.
@@ -800,8 +1105,25 @@ if (key(location.pathname)) {
   document.addEventListener("visibilitychange", checkDetail);
   window.addEventListener("pagehide", checkDetail);
 }
-setInterval(() => {
-  if (document.visibilityState === "visible" && chrome.runtime?.id)
-    chrome.runtime.sendMessage({ op: "tick" }).catch(() => {});
-  if (document.visibilityState === "visible" && chrome.runtime?.id) visibleContacts();
-}, 2000);
+// Mutation observers handle changes immediately. This sweep only re-reads local DOM.
+let activeUntil=0;
+let sweepTimer;
+function scheduleSweep() {
+  clearTimeout(sweepTimer);
+  sweepTimer=setTimeout(()=>{
+    if(!chrome.runtime?.id) return;
+    if(location.pathname.startsWith("/web/geek/chat")) scheduleChatCheck();
+    else if(document.visibilityState==="visible") visibleContacts();
+    scheduleSweep();
+  },activeUntil>Date.now()?5000:30000);
+}
+const scheduleChatCheck=listenForMessages();
+chrome.storage.onChanged.addListener((changes,area)=>{
+  if(area!=="local" || !changes.deliveryActiveUntil) return;
+  activeUntil=changes.deliveryActiveUntil.newValue || 0;
+  scheduleSweep();
+});
+chrome.storage.local.get("deliveryActiveUntil").then(state=>{
+  activeUntil=state.deliveryActiveUntil || 0;
+  scheduleSweep();
+});

@@ -263,3 +263,54 @@ test("resume keeps both result sets without inventing tool calls in the active t
   assert.equal(history[0].content, "制定投递计划");
   assert.deepEqual(resumeMessages(history.slice(0,1), 0, []), history.slice(0,1));
 });
+
+const { detailCollector } = require("../frontend/detail-collection.ts");
+test("a queued job survives cooldown and shares its receipt with a drawer when the batch stops", async t => {
+  let now=0;
+  t.mock.method(Date,"now",()=>now);
+  t.mock.method(global,"setTimeout",(fn,ms)=>{now+=ms;queueMicrotask(fn)});
+  const calls=[],phases=new Set();
+  const collect=detailCollector(async(op,p)=>{
+    if(op!=="detail_status") return calls.push(op);
+    if(now<600000) return {phase:"queued",syncing:true};
+    if(now<610000) return {phase:"reading"};
+    return {phase:"done",result:"read"};
+  });
+  const batch=collect(1,()=>{},()=>now>1000);
+  const drawer=collect(1,phase=>phases.add(phase));
+  assert.equal(await drawer,"read");
+  await batch;
+  assert.deepEqual(calls,["prioritize_detail"]);
+  assert.deepEqual([...phases],["正在同步消息，补采排队中","正在读取岗位详情"]);
+});
+
+test("detail collection handles stop, missing receipts, specific errors and legacy results",async t=>{
+  let now=0, cancels=0, status;
+  t.mock.method(Date,"now",()=>now);
+  t.mock.method(global,"setTimeout",(fn,ms)=>{now+=ms;queueMicrotask(fn)});
+  const collect=detailCollector(async op=>{
+    if(op==="detail_cancel") cancels++;
+    if(op==="detail_status") return status;
+  });
+  await collect(2,undefined,()=>true);
+  assert.equal(cancels,1);
+  status={phase:"queued"};
+  await assert.rejects(collect(2),/未接单/);
+  status={phase:"reading"};
+  await assert.rejects(collect(2),/已接单/);
+  assert.equal(cancels,3);
+  status={phase:"done",result:"blocked",message:"平台限流（429）"};
+  await assert.rejects(collect(2),/429/);
+  status="read";
+  assert.equal(await collect(2),"read");
+});
+
+test("today's actual outreach uses verified contact usage, never plan completions", () => {
+  const {asksActualToday,actualTodayReply}=require("../frontend/job-tools.ts");
+  for (const input of ["我今天投递了多少个岗位？","今天我实际沟通了多少？","今天打招呼几次"]) assert.ok(asksActualToday(input));
+  for (const input of ["今天投递计划完成了多少","昨天沟通了多少","今天投了几个岗位，帮我安排明天的计划"]) assert.ok(!asksActualToday(input));
+  const plan={completed:52,used:60,greetingUsed:null};
+  assert.doesNotMatch(actualTodayReply(plan),/52|60/);
+  assert.match(actualTodayReply(plan),/还没核实/);
+  for(const n of [0,89]) assert.match(actualTodayReply({...plan,greetingUsed:n,greetingAt:"20:07"}),new RegExp("20:07.*\\b"+n+" 个岗位"));
+});

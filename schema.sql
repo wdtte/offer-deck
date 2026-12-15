@@ -122,12 +122,13 @@ CREATE TABLE IF NOT EXISTS recruiter_profiles(
 CREATE TRIGGER IF NOT EXISTS recruiter_changed AFTER UPDATE OF recruiter_key ON jobs
  WHEN OLD.recruiter_key IS NOT NULL AND OLD.recruiter_key IS NOT NEW.recruiter_key
  BEGIN DELETE FROM recruiter_profiles WHERE job_id=NEW.id; END;
-CREATE VIEW IF NOT EXISTS recruiter_activity AS
- SELECT job_id,display_name,role,observed_at,
- CASE WHEN activity IS NULL THEN '未知'
+DROP VIEW IF EXISTS recruiter_activity;
+CREATE VIEW recruiter_activity AS
+ SELECT job_id,display_name,role,observed_at,activity AS observed_activity,
+ CASE WHEN activity IS NULL OR observed_at IS NULL THEN '未知'
  WHEN date(observed_at,'unixepoch','localtime') != date('now','localtime')
    OR (activity IN ('在线','刚刚活跃') AND observed_at<=unixepoch()-900)
-   OR (activity IN ('1小时内活跃','24小时内活跃') AND observed_at<=unixepoch()-3600) THEN '已过期'
+   OR (activity IN ('1小时内活跃','24小时内活跃') AND observed_at<=unixepoch()-3600) THEN '未知'
  ELSE activity END activity_label
  FROM recruiter_profiles;
 
@@ -322,9 +323,24 @@ CREATE TABLE IF NOT EXISTS batch_tasks(
  attempted INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS batch_day ON batch_tasks(day,attempted);
-CREATE VIEW IF NOT EXISTS plan_budget AS
- SELECT scheduled_date day,count(*) total FROM apply_plan_items
- WHERE status!='removed' GROUP BY scheduled_date;
+CREATE TABLE IF NOT EXISTS greeting_usage(
+ day TEXT PRIMARY KEY, used INTEGER NOT NULL CHECK(used BETWEEN 0 AND 150), observed_ms INTEGER NOT NULL
+);
+-- Only unconfirmed work after the snapshot needs a temporary reservation.
+CREATE VIEW IF NOT EXISTS greeting_budget AS
+ SELECT g.day,g.used,g.observed_ms,g.used+(
+   SELECT count(DISTINCT q.job_id) FROM delivery_queue q JOIN batch_tasks b ON b.task=q.id
+   WHERE b.day=g.day AND (q.state='sending' OR (q.state IN ('sent','review')
+     AND (q.finished_at IS NULL OR unixepoch(q.finished_at)*1000+999>=g.observed_ms)))
+ ) committed FROM greeting_usage g;
+DROP VIEW IF EXISTS plan_budget;
+CREATE VIEW plan_budget AS
+ SELECT i.scheduled_date day,CASE WHEN g.day IS NULL THEN count(*) ELSE
+   g.committed+count(DISTINCT i.job_id) FILTER(WHERE i.status='pending' AND
+     NOT EXISTS(SELECT 1 FROM delivery_queue q WHERE q.job_id=i.job_id AND q.state IN ('sending','sent','review')))
+   END total
+ FROM apply_plan_items i LEFT JOIN greeting_budget g ON i.scheduled_date=g.day
+ WHERE i.status!='removed' GROUP BY i.scheduled_date;
 CREATE TRIGGER IF NOT EXISTS limit_plan_insert AFTER INSERT ON apply_plan_items
  WHEN NEW.status='pending' AND (SELECT total FROM plan_budget WHERE day=NEW.scheduled_date)>150
  BEGIN SELECT RAISE(ABORT,'当日跨会话预算超过 150，请调整日期'); END;
@@ -448,4 +464,54 @@ CREATE TABLE IF NOT EXISTS pending_messages(
  thread_id INTEGER NOT NULL REFERENCES pending_threads(id) ON DELETE CASCADE,
  identity TEXT NOT NULL, message TEXT NOT NULL CHECK(json_valid(message)),
  UNIQUE(thread_id,identity)
+);
+
+-- Negative message ids refer to pending_messages, positive ids to conversation_messages.
+CREATE TABLE IF NOT EXISTS chat_display_order(
+ message_id INTEGER PRIMARY KEY, position INTEGER NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS clear_pending_order AFTER DELETE ON pending_messages
+ BEGIN DELETE FROM chat_display_order WHERE message_id=-OLD.id; END;
+CREATE TRIGGER IF NOT EXISTS clear_bound_order AFTER DELETE ON conversation_messages
+ BEGIN DELETE FROM chat_display_order WHERE message_id=OLD.id; END;
+
+CREATE TABLE IF NOT EXISTS chat_list_times(
+ job_id INTEGER PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
+ at_ms INTEGER NOT NULL, date_only INTEGER NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS clear_chat_list_time AFTER UPDATE OF recruiter_key ON jobs
+ WHEN NEW.recruiter_key IS NOT OLD.recruiter_key
+ BEGIN DELETE FROM chat_list_times WHERE job_id=NEW.id; END;
+
+CREATE TABLE IF NOT EXISTS chat_list_previews(
+ job_id INTEGER PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
+ preview TEXT NOT NULL, unread INTEGER NOT NULL, at_ms INTEGER NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS clear_chat_preview AFTER UPDATE OF recruiter_key ON jobs
+ WHEN NEW.recruiter_key IS NOT OLD.recruiter_key
+ BEGIN DELETE FROM chat_list_previews WHERE job_id=NEW.id; END;
+
+CREATE TABLE IF NOT EXISTS chat_refs(
+ ref TEXT PRIMARY KEY, job_id INTEGER NOT NULL REFERENCES jobs(id) ON DELETE CASCADE
+);
+CREATE TRIGGER IF NOT EXISTS clear_chat_refs AFTER UPDATE OF recruiter_key ON jobs
+ WHEN NEW.recruiter_key IS NOT OLD.recruiter_key
+ BEGIN DELETE FROM chat_refs WHERE job_id=NEW.id; END;
+
+CREATE TABLE IF NOT EXISTS connector_events(
+ id INTEGER PRIMARY KEY,
+ source TEXT NOT NULL, object TEXT NOT NULL, reason TEXT NOT NULL,
+ kind TEXT NOT NULL CHECK(kind IN ('Normal','Warning')),
+ message TEXT NOT NULL, first_ms INTEGER NOT NULL, last_ms INTEGER NOT NULL,
+ occurrences INTEGER NOT NULL DEFAULT 1,
+ UNIQUE(source,object,reason,kind)
+);
+CREATE INDEX IF NOT EXISTS connector_events_recent ON connector_events(last_ms DESC,id DESC);
+CREATE TRIGGER IF NOT EXISTS limit_connector_events AFTER INSERT ON connector_events
+ BEGIN DELETE FROM connector_events WHERE id IN
+   (SELECT id FROM connector_events ORDER BY last_ms DESC,id DESC LIMIT -1 OFFSET 500); END;
+
+CREATE TABLE IF NOT EXISTS deep_chat_checks(
+ ref TEXT PRIMARY KEY, name TEXT NOT NULL, stamp TEXT NOT NULL,
+ reason TEXT NOT NULL, ticket TEXT NOT NULL, messages INTEGER NOT NULL DEFAULT 0
 );

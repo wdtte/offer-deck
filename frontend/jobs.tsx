@@ -39,8 +39,8 @@ function pageNumbers(current: number, total: number) {
   return [1, null, current - 1, current, current + 1, null, total];
 }
 
-import { ArrowDown, ArrowUpDown } from "lucide-react";
-import { localMinute, recruiter, type Recruiter } from "./recruiter";
+import { ArrowDown, ArrowUpDown, CircleDashed, CircleCheck, Clock3, Send, MessageCircle, FilePenLine, CircleAlert, CircleMinus } from "lucide-react";
+import { activityText, localMinute, type Recruiter } from "./recruiter";
 type Row = Recruiter & {
   id: number;
   url: string;
@@ -86,6 +86,55 @@ const states = [
   "rejected",
   "ignored",
 ];
+function RecruiterCell({ row }: { row: Row }) {
+  const label = row.activityLabel || "未知";
+  const past = label === "未知" && row.observedActivity && row.observedActivity !== "未知";
+  const active = label === "在线" || label === "刚刚活跃";
+  const observed = row.observedAt ? localMinute(row.observedAt) : "";
+  const person = [row.recruiterName, row.recruiterRole].filter(Boolean).join(" · ");
+  const hint = [person, activityText(row), observed && "采集于 " + observed].filter(Boolean).join(" · ");
+  return (
+    <div className="flex w-48 flex-col gap-0.5 whitespace-nowrap" title={hint}>
+      <div className="flex items-center gap-2 leading-5">
+        <span aria-hidden="true" className={active ? "size-1.5 rounded-full bg-chart-2" :
+          label === "未知" ? "size-1.5 rounded-full border border-muted-foreground" :
+          "size-1.5 rounded-full bg-muted-foreground"} />
+        <span className={label === "未知" ? "text-muted-foreground" : undefined}>
+          {past ? "上次" + row.observedActivity : label}
+        </span>
+        {observed && observed !== "未知" && (
+          <span className="text-xs tabular-nums text-muted-foreground">{observed.slice(5)}</span>
+        )}
+      </div>
+      {person && <span className="truncate pl-3.5 text-xs text-muted-foreground">{person}</span>}
+    </div>
+  );
+}
+
+const statusIcons: Record<string, typeof CircleDashed> = {
+  new: CircleDashed, draft: FilePenLine, queued: Clock3, sending: Send,
+  sent: CircleCheck, contacted: MessageCircle, review: CircleAlert,
+  ignored: CircleMinus, applied: CircleCheck,
+};
+
+function StatusCell({ row }: { row: Row }) {
+  const Icon = row.authorized ? Clock3 : statusIcons[row.status] ?? CircleMinus;
+  const tone = row.status === "review" ? "text-destructive" :
+    ["sent", "contacted", "applied"].includes(row.status) ? "text-chart-2" :
+    row.authorized || row.status === "sending" ? "text-(--field-focus)" : "text-muted-foreground";
+  return (
+    <div className="flex min-w-24 flex-col gap-0.5 whitespace-nowrap">
+      <div className="flex items-center gap-1.5 leading-5">
+        <Icon aria-hidden="true" className={"size-3.5 " + tone} />
+        <span className={row.status === "review" ? "text-destructive" : undefined}>
+          {row.authorized ? "已授权" : phase(row.status)}
+        </span>
+      </div>
+      {row.progress && <span className="pl-5 text-xs text-muted-foreground">{row.progress}</span>}
+    </div>
+  );
+}
+
 const eligible = (r: Row) => r.status === "new" || r.status === "draft";
 const logos = new Map<number, Promise<string>>();
 function Company({ row }: { row: Row }) {
@@ -277,17 +326,12 @@ export function Jobs({
     {
       id: "recruiter",
       header: () => (
-        <Button variant="ghost" size="sm" aria-pressed={query.activeFirst}
+        <Button className="-ml-2.5" variant="ghost" size="sm" aria-pressed={query.activeFirst}
           onClick={() => filter({ activeFirst: !query.activeFirst })}>
           招聘者活跃度 {query.activeFirst ? <ArrowDown /> : <ArrowUpDown />}
         </Button>
       ),
-      cell: ({ row }) => (
-        <div className="max-w-48 whitespace-normal wrap-anywhere" title={recruiter(row.original)}>
-          <div>{row.original.activityLabel || "未知"}{row.original.observedAt && <small className="ml-1 text-muted-foreground" title={"活跃度采集于 " + localMinute(row.original.observedAt)}>{localMinute(row.original.observedAt).slice(5)}</small>}</div>
-          <small className="text-muted-foreground">{[row.original.recruiterName, row.original.recruiterRole].filter(Boolean).join(" · ")}</small>
-        </div>
-      ),
+      cell: ({ row }) => <RecruiterCell row={row.original} />,
     },
     { accessorKey: "salary", header: "薪资", cell: ({ row }) => salary(row.original.salary) },
     {
@@ -303,14 +347,7 @@ export function Jobs({
     {
       accessorKey: "status",
       header: "状态",
-      cell: ({ row: { original: r } }) => (
-        <div className="flex flex-col items-start gap-1">
-        <Badge variant={r.status === "review" ? "destructive" : "secondary"}>
-          {r.authorized ? "已授权" : phase(r.status)}
-        </Badge>
-        {r.progress && <small className="text-muted-foreground">{r.progress}</small>}
-        </div>
-      ),
+      cell: ({ row }) => <StatusCell row={row.original} />,
     },
     { accessorKey: "date", header: "采集时间", cell: ({ row }) => localMinute(row.original.date) },
   ];
@@ -401,7 +438,7 @@ export function Jobs({
           options={{ 默认: query.folder === "all" ? "隐藏超7天未活跃" : "全部活跃度", 全部: "不限活跃度",
             在线: "在线", 刚刚活跃: "刚刚活跃", "1小时内活跃": "1小时内活跃", "24小时内活跃": "24小时内活跃",
             今日活跃: "今日活跃", "3日内活跃": "3日内活跃", "7日内活跃": "7日内活跃",
-            超过7天未活跃: "超过7天未活跃", 未知: "未知", 已过期: "已过期" }}
+            超过7天未活跃: "超过7天未活跃", 未知: "未知" }}
           onChange={(activity) => filter({ filters: { ...query.filters, activity } })} />
         <Button
           variant="outline"

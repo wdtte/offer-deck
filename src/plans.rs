@@ -23,7 +23,8 @@ SELECT json_object('id',j.id,'session',w.session,'source',s.title,'item',w.item,
  'recruiterName',r.display_name,'recruiterRole',r.role,'activityLabel',coalesce(r.activity_label,'未知'),'title',j.title,'company',j.company,'salary',j.salary,'body',CASE WHEN bt.use_default THEN '' ELSE coalesce(w.greeting,j.body,'') END,'draft',j.body,
  'ready',j.recruiter_key IS NOT NULL,'authorized',j.status='queued' AND j.authorized_until>unixepoch(),'status',CASE WHEN w.phase='queued' AND bt.task IS NOT NULL THEN 'ready'
  WHEN w.phase='planned' AND w.day<date('now','+8 hours') THEN 'expired' ELSE w.phase END,
- 'task',w.task,'priority',w.priority,'result',(SELECT result_detail FROM delivery_queue WHERE id=w.task),'stages',bt.stages,'attach',json(CASE WHEN o.attach THEN 'true' ELSE 'false' END))
+ 'task',w.task,'priority',w.priority,
+ 'executedAt',(SELECT datetime(claimed_at,'+8 hours') FROM delivery_queue WHERE id=w.task),'result',(SELECT result_detail FROM delivery_queue WHERE id=w.task),'stages',bt.stages,'attach',json(CASE WHEN o.attach THEN 'true' ELSE 'false' END))
 FROM work w LEFT JOIN batch_tasks bt ON bt.task=w.task LEFT JOIN plan_options o ON o.item=w.item JOIN inbox j ON j.id=w.job LEFT JOIN recruiter_activity r ON r.job_id=j.id LEFT JOIN assistant_sessions s ON s.id=w.session
 WHERE (w.task=j.task OR w.phase IN ('failed','contacted') OR (j.task IS NULL AND (j.status IN ('new','draft') OR w.phase IN ('done','cancelled'))))
  AND (?1 IS NULL OR (j.id=?1 AND w.session=?2 AND w.item=?3 AND w.phase='planned'))

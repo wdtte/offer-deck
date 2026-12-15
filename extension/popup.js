@@ -154,8 +154,16 @@ $("#copy").onclick = async () => {
     $("#copy").textContent = "请手动复制";
   }
 };
+$("#contacts").onclick = async () => {
+  $("#contacts").disabled = true;
+  await chrome.runtime.sendMessage({op:"checkContacts"});
+  await update();
+};
 async function update() {
+  const {contactProgress} = await chrome.storage.local.get("contactProgress");
+  $("#contactProgress").textContent = contactProgress?.label || "";
   const s = await chrome.storage.local.get(["status", "running", "token", "detailLog"]);
+  $("#contacts").disabled = !s.token || Date.now() < contactProgress?.until;
   if (token !== (s.token || "")) await loadPrompt(s.token || "");
   const log = document.querySelector("#log");
   log.replaceChildren(...(s.detailLog || []).map(entry => {

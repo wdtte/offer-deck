@@ -1,3 +1,16 @@
+// Only single-purpose count questions bypass the model. Keep compound requests intact.
+export function asksActualToday(text: string) {
+  const input = text.normalize("NFKC").replace(/[\s?。!？]/g, "");
+  return /^(?:请问|查一下|帮我查一下|帮我看看)?(?:我)?(?:今天|今日)(?:我)?(?:实际|一共|总共|已经|主动|已)*(?:投递|投|沟通|打招呼|打了招呼|联系)(?:成功|过|了)*(?:多少|几)(?:个|次|家|份)?(?:岗位|职位|公司|招呼|简历|招聘者|人)?(?:了|呢|呀|啊)?$/.test(input);
+}
+
+export function actualTodayReply(data: {greetingUsed?: number | null; greetingAt?: string | null}) {
+  if (data.greetingUsed == null)
+    return "今天实际主动沟通的岗位数还没核实。请等沟通记录同步完成，或在扩展中点击「核对沟通状态并补齐岗位」后再查。";
+  const when = data.greetingAt ? "截至北京时间 " + data.greetingAt + "，" : "";
+  return when + "今天你在 BOSS 直聘主动沟通了 **" + data.greetingUsed + " 个岗位**，包含计划外的主动沟通。";
+}
+
 export function planningRequest(text: string) {
   text = text.replace(/(?:不要|不用|先不|无需|不必)\s*(?:附上?|发送?|带上?|上传|写|生成|使用)?\s*(?:图片简历|简历(?:截图|照片|图片)?|附件|专属招呼|打招呼用语|文案)/g, "");
   return /投递计划|投递排期|安排投递|制定排期|投递.{1,16}的?计划|(?:制定|生成|安排|做).{0,12}岗位.{0,5}投递/.test(text) &&
@@ -38,7 +51,7 @@ export function planRefusal(count: number, occupied = 0, exhausted = false) {
   if (count > 150) return "每天最多只能投递 150 个岗位。本次请求超过上限，未生成投递计划，请减少数量。";
   if (exhausted) return "平台提示今天的沟通额度已耗尽。每天最多只能投递 150 个岗位，未生成投递计划。";
   if (count + occupied > 150)
-    return "每天最多只能投递 150 个岗位。今天本地还可安排 " + Math.max(0, 150 - occupied) + " 个，本次未生成投递计划。";
+    return "每天最多只能投递 150 个岗位。今天还可安排 " + Math.max(0, 150 - occupied) + " 个，本次未生成投递计划。";
   return "";
 }
 

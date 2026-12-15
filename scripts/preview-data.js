@@ -9,7 +9,7 @@ const roles = [
   ["交互设计师", "元点创新", "广州", "18-28K", "Figma", "交互设计"],
   ["后端开发工程师", "望川科技", "成都", "22-35K", "Go", "MySQL"],
 ];
-const levels = ["在线","今日活跃","3日内活跃","7日内活跃","未知","已过期","超过7天未活跃"];
+const levels = ["在线","今日活跃","3日内活跃","7日内活跃","未知","未知","超过7天未活跃"];
 const jobs = Array.from({ length: 47 }, (_, i) => {
   const [title, company, location, salary, ...tags] = roles[i % roles.length];
   const status = [
@@ -41,12 +41,13 @@ const jobs = Array.from({ length: 47 }, (_, i) => {
     location,
     salary,
     activityLabel: levels[i % levels.length],
+    observedActivity: i % levels.length === 5 ? "在线" : undefined,
     recruiterName: i % 2 ? "王女士" : "周先生",
     recruiterRole: i % 2 ? "招聘经理" : "技术负责人",
     tags,
     status,
     date: new Date(Date.now() - i * 360000).toISOString(),
-    observedAt: i % levels.length === 4 ? undefined : Math.floor(Date.now() / 1000) - i * 60,
+    observedAt: i % levels.length === 4 ? undefined : Math.floor(Date.now() / 1000) - (i % levels.length === 5 ? 86400 : i * 60),
     experience: ["3-5 年", "5-10 年", "1-3 年"][i % 3],
     ready: 1,
     description:
@@ -89,9 +90,10 @@ const drafts = new Map();
 const previewTraces = [];
 const previewPools = new Map();
 const previewPlans = new Map();
+const planSession = "4f54b751-e2bb-40ea-9c99-f7fa6c6a780a";
 const sessions = new Map(
   topics.map((title, i) => [
-    "demo" + i,
+    i === 1 ? planSession : "demo" + i,
     {
       title,
       messages: i
@@ -186,7 +188,11 @@ function page(p) {
     eligible: eligible.length,
   };
 }
-const connector = { browser: "Google Chrome", connected: false, logs: [] };
+const connector = { browser: "Google Chrome", connected: false, logs: [], events: [
+  {id:3,type:"Normal",object:"岗位 #47",source:"桌面端",reason:"已关联岗位",message:"已根据会话职位卡片补齐岗位详情",first:Date.now()-5000,last:Date.now()-5000,count:1},
+  {id:2,type:"Warning",object:"会话 #12",source:"扩展",reason:"待关联",message:"职位与会话信息不一致",first:Date.now()-180000,last:Date.now()-60000,count:2},
+  {id:1,type:"Normal",object:"求职意向",source:"扩展",reason:"定时采集",message:"已启动每 3 小时一次的推荐采集",first:Date.now()-11000000,last:Date.now()-200000,count:2}
+] };
 let sessionStart = 0;
 let lastSync = 0;
 let logId = 0;
@@ -202,23 +208,36 @@ recordActivity("info", "浏览器检测", "默认浏览器为 Google Chrome");
 recordActivity("warning", "扩展检测", "未检测到 Applyst 扩展");
 
 const today = new Date().toLocaleDateString("sv-SE",{timeZone:"Asia/Shanghai"});
-const progress = {day:today,completed:0,scheduled:2,paused:false,
+const progress = {day:today,completed:0,scheduled:2,paused:false,greetingUsed:37,greetingRemaining:113,greetingAt:"09:18",
   attempts: 3, claimedJobs: 2, failedJobs: 2, get plannedJobs() { return this.scheduled + this.failedJobs; },
-  get used() { return this.attempts + [...plan.values()].filter(r => r.status === "ready").length; }};
+  get used() { return new Set([47,38,...[...plan].filter(([,r])=>r.status==="ready").map(([id])=>id)]).size; }};
 const plan = new Map([
   [46, { item: 1, date: today, priority:1 }],
-  [47, { item: 4, date: today, priority:4, status:"failed", task:201, resettable:true, result:"未找到招聘者标识" }],
-  [38, { item: 5, date: today, priority:5, status:"failed", task:202, resettable:true, result:"未找到沟通入口" }],
+  [47, { item: 4, date: today, priority:4, status:"failed", task:201, executedAt:today+" 09:15:08", resettable:true, result:"未找到招聘者标识" }],
+  [38, { item: 5, date: today, priority:5, status:"failed", task:202, executedAt:today+" 09:15:30", resettable:true, result:"未找到沟通入口" }],
   [45, { item: 2, date: today, priority:2 }],
   [43, { item: 3, date: "2025-01-01", priority:3, status:"expired" }],
 ]);
-let lastReturn;
+const detailStarted = new Map();
+let lastReturn, syncStart;
 async function mock(op, p) {
   const row = jobs.find((j) => j.id === Math.abs(p.id));
   switch (op) {
-    case "collect_messages":
-      await new Promise(resolve=>setTimeout(resolve,450));
-      return {count:jobs.filter(j=>j.progress).length,skipped:0};
+    case "deep_report":return [{name:"陈经理",reason:"历史起点未确认"},{name:"张女士",reason:""}];
+    case "message_sync_progress": {
+      if(!syncStart) return null;
+      const elapsed=Date.now()-syncStart;
+      const total=jobs.filter(j=>j.progress).length;
+      return elapsed<1200 ? {seen:Math.floor(elapsed/200),processed:0,total:0}
+        : {seen:total,processed:Math.min(total,Math.floor((elapsed-1200)/650)),total};
+    }
+    case "collect_messages": {
+      syncStart=Date.now();
+      const seenRows=jobs.filter(j=>j.progress).length;
+      await new Promise(resolve=>setTimeout(resolve,2000+seenRows*650));
+      syncStart=undefined;
+      return p.deep?{seenRows,count:seenRows}:{seenRows,count:seenRows-1,unread:1,skipped:0};
+    }
     case "open_messages":return true;
     case "conversation_list":return jobs.filter(j=>j.progress).map((j,i)=>({
       ...j,id:i===0?-j.id:j.id,avatar:i%2?undefined:"data:image/svg+xml,"+encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 40"><rect width="40" height="40" fill="#bdd8ed"/><circle cx="20" cy="17" r="12" fill="#35435c"/><circle cx="20" cy="19" r="8" fill="#ffd7b3"/><circle cx="20" cy="42" r="15" fill="#417598"/></svg>'),recruiter:j.recruiterName,role:j.recruiterRole,at:Math.floor(Date.now()/1000)-i*700,
@@ -235,7 +254,7 @@ async function mock(op, p) {
     case "batch_reset_failed":
       if (p.items.some(r => !plan.get(r.id)?.resettable || plan.get(r.id).task !== r.task)) throw Error("计划已变化");
       for (const r of p.items) {
-        Object.assign(plan.get(r.id), {status:"planned",date:today,task:null,resettable:false,result:null});
+        Object.assign(plan.get(r.id), {status:"planned",date:today,task:null,executedAt:null,resettable:false,result:null});
         progress.scheduled++;
         progress.failedJobs--;
       }
@@ -284,7 +303,7 @@ async function mock(op, p) {
       return true;
     case "plan_rows":
       return jobs.filter(j => (j.task || plan.has(j.id)) && j.status !== "ignored").map(j => ({
-        ...j, source: sessions.get("demo0")?.title, session: "demo0", item: null, date: null,
+        ...j, session: sessions.has(planSession) ? planSession : null, item: null, date: null,
         ...plan.get(j.id), time: plan.get(j.id)?.time || (j.task ? "14:00" : null), draft: j.body, body: j.confirmed ?? plan.get(j.id)?.body ?? j.body,
         status: j.task ? j.status : plan.get(j.id)?.status || ("planned"),
       }));
@@ -426,19 +445,26 @@ async function mock(op, p) {
       return selected.length;
     }
     case "prioritize_detail":
-      row.description ||= "已补采模拟岗位详情。";
-      version++;
+      detailStarted.set(p.ticket, Date.now());
       return true;
-    case "detail_status":
+    case "detail_cancel":
+      return detailStarted.delete(p.ticket);
+    case "detail_status": {
+      const elapsed = Date.now() - detailStarted.get(p.ticket);
+      if (elapsed < 3000) return p.verbose ? {phase:elapsed < 1500 ? "queued" : "reading"} : null;
+      detailStarted.delete(p.ticket);
+      row.description ||= "已补采模拟岗位详情。";
       if (row.id === 47) {
         row.contacted = 1;
         row.exchanged = true;
         row.status = "contacted";
       } else if (row.id % 2 === 0) row.contacted ??= 0;
       row.activityLabel = "刚刚活跃";
+      row.observedActivity = row.activityLabel;
       row.observedAt = Math.floor(Date.now() / 1000);
       version++;
-      return "read";
+      return p.verbose ? {phase:"done",result:"read"} : "read";
+    }
     case "authorize":
       throw Error("浏览器预览不会授权或发送消息");
     case "save":

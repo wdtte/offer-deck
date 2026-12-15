@@ -49,7 +49,7 @@ pub(super) fn save(db: &Connection, id: i64, j: &V) -> rusqlite::Result<()> {
             !s.is_empty() && s.chars().count() <= 64 && !s.chars().any(char::is_control)
         })
     };
-    let name = field("recruiterName");
+    let name = field("recruiterName").filter(|n| Some(*n)!=field("company"));
     let role = field("recruiterRole");
     let activity = field("recruiterActivity").and_then(classify);
     if name.is_none() && role.is_none() && activity.is_none() {
@@ -104,7 +104,14 @@ fn profiles() {
     )
     .unwrap();
     call("jobs", json!([{"key":"aa","title":"A"}]));
-    assert_eq!(detail()["activityLabel"], "已过期");
+    assert_eq!(detail()["activityLabel"], "未知");
+    assert_eq!(detail()["observedActivity"], "在线");
+    let unknown = call("inbox_page", json!({"filters":{"activity":"未知"},"activeFirst":true}));
+    assert_eq!(unknown["count"], 2);
+    let prior = unknown["jobs"].as_array().unwrap().iter().find(|j| j["id"]==id).unwrap();
+    assert_eq!(prior["observedActivity"], "在线");
+    assert_eq!(prior["observedAt"], detail()["observedAt"]);
+    assert_eq!(call("inbox_page", json!({"filters":{"activity":"在线"}}))["count"], 0);
     call("jobs", json!([{"key":"aa","title":"A","boss":"other"}]));
     assert!(detail()["recruiterName"].is_null());
     assert_eq!(detail()["activityLabel"], "未知");

@@ -240,7 +240,7 @@ export const definitions = {
     output: "原操作和影响数量",
   },
   delivery_progress: {
-    description:"查询北京时间当日本地预算、暂停、平台额度提示、执行进度和失败原因，无授权能力。",
+    description:"查询北京时间今天实际投递或主动沟通的岗位数只用 greetingUsed（含计划外），同时注明 greetingAt。为空时回答尚未核实。completed、used、claimedJobs 不代表实际沟通数。仅在明确询问投递计划时报告计划执行进度。无授权能力。",
     inputSchema:z.strictObject({}),
     output:"当日进度及异常明细",
   },

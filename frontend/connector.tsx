@@ -60,7 +60,20 @@ type Entry = {
   level: "info" | "success" | "warning" | "error";
 };
 
+type ConnectorEvent = {
+  id: number;
+  type: "Normal" | "Warning";
+  reason: string;
+  object: string;
+  source: string;
+  message: string;
+  first: number;
+  last: number;
+  count: number;
+};
+
 type Snapshot = {
+  events?: ConnectorEvent[];
   browser: string;
   version?: string;
   connected: boolean;
@@ -75,6 +88,46 @@ const time = new Intl.DateTimeFormat("zh-CN", {
   second: "2-digit",
   hour12: false,
 });
+
+const stamp = new Intl.DateTimeFormat("zh-CN", {
+  month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false,
+});
+
+function Events({ entries }: { entries: ConnectorEvent[] }) {
+  const [query, search] = useState("");
+  const [kind, select] = useState("");
+  const rows = entries.filter(e => (!kind || e.type === kind) &&
+    [e.object, e.reason, e.message, e.source].join(" ").toLowerCase().includes(query.trim().toLowerCase()));
+  return <section className="flex min-w-0 flex-col gap-3" aria-label="同步事件">
+    <div className="flex flex-wrap items-center justify-between gap-3">
+      <h2 className="flex items-center gap-2 font-medium">事件 <Badge variant="secondary">{rows.length}</Badge></h2>
+      <div className="flex min-w-0 flex-wrap items-center gap-2">
+        <InputGroup className="min-w-32 flex-1 sm:w-56 sm:flex-none">
+          <InputGroupAddon><Search /></InputGroupAddon>
+          <InputGroupInput type="search" aria-label="搜索事件" placeholder="搜索对象、原因或来源" value={query} onChange={e=>search(e.target.value)} />
+        </InputGroup>
+        <Choice label="事件类型" value={kind} options={{"":"全部类型",Normal:"正常",Warning:"警告"}} onChange={select} />
+      </div>
+    </div>
+    {rows.length ? <div className="max-h-80 overflow-auto">
+      <Table aria-label="同步和扩展事件">
+        <TableHeader><TableRow>
+          <TableHead>最近发生</TableHead><TableHead>类型</TableHead><TableHead>对象与来源</TableHead>
+          <TableHead>原因与说明</TableHead><TableHead className="text-right">次数</TableHead>
+        </TableRow></TableHeader>
+        <TableBody>{rows.map(e=><TableRow key={e.id}>
+          <TableCell className="tabular-nums">{stamp.format(e.last)}
+            {e.count>1 && <FieldDescription>首次 {stamp.format(e.first)}</FieldDescription>}
+          </TableCell>
+          <TableCell><Badge variant={e.type==="Warning"?"destructive":"secondary"}>{e.type==="Warning"?"警告":"正常"}</Badge></TableCell>
+          <TableCell>{e.object}<FieldDescription>{e.source}</FieldDescription></TableCell>
+          <TableCell className="min-w-40 whitespace-normal">{e.reason}<FieldDescription>{e.message}</FieldDescription></TableCell>
+          <TableCell className="text-right tabular-nums">{e.count}</TableCell>
+        </TableRow>)}</TableBody>
+      </Table>
+    </div> : <Empty><EmptyTitle>{entries.length ? "没有匹配的事件" : "暂无同步事件"}</EmptyTitle></Empty>}
+  </section>;
+}
 
 function WorkLog({ entries }: { entries: Entry[] }) {
   const [query, setQuery] = useState("");
@@ -322,6 +375,7 @@ export function Connector({
           </Alert>
         )}
       </section>
+      <Events entries={snapshot?.events ?? []} />
       <WorkLog entries={snapshot?.logs ?? []} />
       <FieldGroup className="gap-4">
         <div className="flex flex-wrap items-center gap-3">

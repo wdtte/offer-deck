@@ -1,3 +1,4 @@
+import { AlertDialog, AlertDialogTrigger, AlertDialogContent, AlertDialogHeader, AlertDialogTitle, AlertDialogDescription, AlertDialogFooter, AlertDialogCancel, AlertDialogAction } from "@/components/ui/alert-dialog";
 import { useEffect, useRef, useState } from "react";
 import { ArrowLeft, ExternalLink, RefreshCw, MessagesSquare, Search } from "lucide-react";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
@@ -11,13 +12,14 @@ import { ChatMessage, reactionKey, readReactions } from "./ai-elements/message";
 
 import { MessageScrollerProvider, MessageScroller, MessageScrollerViewport, MessageScrollerContent, MessageScrollerItem } from "@/components/ui/message-scroller";
 import { ScrollArea } from "@/components/ui/scroll-area";
+import { Progress } from "@/components/ui/progress";
 import { Spinner } from "@/components/ui/spinner";
 import { toast } from "sonner";
 import { cn } from "./cn";
 import { call } from "./desktop";
 import { localMinute } from "./recruiter";
 
-type Thread = { avatarId?:number; avatar?:string; id:number; title:string; company:string; recruiter:string; role?:string; progress:string; incomingUnread?:boolean; replyState?:string; preview:string; at:number };
+type Thread = { avatarId?:number; avatar?:string; id:number; title:string; company:string; recruiter:string; role?:string; progress:string; incomingUnread?:boolean; replyState?:string; preview:string; dateOnly?:boolean; at:number };
 type Entry = { id:number; sender:"me"|"boss"; text:string; at:number };
 type History = { id:number; messages:Entry[]; more:boolean };
 
@@ -76,19 +78,52 @@ function NoMessages({title}:{title:string}) {
   </EmptyHeader></Empty>;
 }
 
+type SyncProgress = { processed:number; total:number; seen:number };
+
+function SyncMeter({progress}:{progress:SyncProgress|null}) {
+  const {processed=0,total=0,seen=0}=progress ?? {};
+  const label=total ? "同步中 "+processed+"/"+total : seen ? "扫描中 "+seen+" 个会话" : "同步中…";
+  return <div className="mx-2 flex min-w-24 flex-1 flex-col gap-1" title={total ? "已处理会话数 / 本轮会话总数" : "正在读取会话列表"}>
+    <small className="whitespace-nowrap text-xs tabular-nums text-muted-foreground">{label}</small>
+    <Progress aria-label="会话同步进度" aria-valuetext={label} value={total ? processed/total*100 : null} />
+  </div>;
+}
+
 export function Conversations({inspect}:{inspect:(id:number)=>void}) {
   const [revision,refreshHistory]=useState(0);
-  const [collecting,setCollecting]=useState(false);
+  const [started,setStarted]=useState(false);
+  const [sync,setSync]=useState<SyncProgress|null>(null);
+  const collecting=started || sync!==null;
+  useEffect(()=>{
+    let live=true, timer:number|undefined;
+    async function refreshProgress() {
+      try {
+        const next=await call("message_sync_progress");
+        if(!live) return;
+        setSync(next ?? null);
+        if(!started && !next) return;
+      } catch { if(!started) return; }
+      if(live) timer=window.setTimeout(refreshProgress,650);
+    }
+    void refreshProgress();
+    return ()=>{live=false;window.clearTimeout(timer)};
+  },[started]);
   const [report,setReport]=useState("");
-  async function collect() {
-    setCollecting(true);
-    setReport("正在逐条同步，每次打开会话至少间隔 0.5 秒…");
+  const [audit,setAudit]=useState<{name:string;reason:string}[]>([]);
+  useEffect(()=>{
+    let live=true;
+    if(!collecting) void call("deep_report").then(rows=>{if(live) setAudit(rows ?? [])}).catch(()=>{});
+    return ()=>{live=false};
+  },[collecting]);
+  async function collect(deep=false) {
+    setStarted(true);
+    setReport("");
     try {
-      const result=await call("collect_messages");
+      const result=await call("collect_messages",{deep});
       refreshHistory(n=>n+1);
-      setReport("已同步 "+result.count+" 个会话"+(result.unread ? "，跳过 "+result.unread+" 个未读会话" : "")+(result.unchanged ? "，跳过 "+result.unchanged+" 个未变化的会话" : "")+(result.skipped ? "，另有 "+result.skipped+" 个未读到记录" : ""));
+      setReport((result.seenRows ? "列表识别 "+result.seenRows+" 个会话"+(result.totalUnknown?"（平台总数未知）":"")+"，" : "")+"已同步 "+result.count+" 个会话的正文"+(result.unread ? "，跳过 "+result.unread+" 个未读会话" : "")+(result.unchanged ? "，跳过 "+result.unchanged+" 个未变化的会话" : "")+(result.skipped ? "，另有 "+result.skipped+" 个未读到记录" : ""));
     } catch(e) {setReport(String(e))}
-    finally {setCollecting(false)}
+    finally {setStarted(false);setSync(null)}
   }
   const [threads,setThreads]=useState<Thread[]>();
   const [selected,select]=useState<number>();
@@ -127,13 +162,13 @@ export function Conversations({inspect}:{inspect:(id:number)=>void}) {
   },[id,limit,revision]);
   const current=history?.id===id ? history : undefined;
   const messages=current?.messages ?? [];
-  return <section className="flex h-full min-h-0" aria-label="已沟通">
+  return <section className="chat-panel flex h-full min-h-0 bg-workspace" aria-label="已沟通">
     <aside className={cn("flex w-full min-w-0 flex-col gap-3 border-r py-5 md:w-80 lg:w-96",selected && thread && "hidden md:flex")}>
       <div className="flex flex-wrap items-center justify-between gap-1 px-4">
         <div className="flex shrink-0 items-center gap-1">
           <h1 className="flex items-center gap-1.5 text-xl font-semibold">
             已沟通
-            {threads && <Badge variant="secondary" className="tabular-nums">{threads.length}</Badge>}
+            {threads && !collecting && <Badge variant="secondary" className="tabular-nums">{threads.length}</Badge>}
           </h1>
           <Tooltip>
             <TooltipTrigger asChild>
@@ -141,7 +176,7 @@ export function Conversations({inspect}:{inspect:(id:number)=>void}) {
                 variant="ghost"
                 size="icon-sm"
                 className="size-7"
-                aria-label="同步沟通状态"
+                aria-label="同步消息"
                 aria-busy={collecting}
                 aria-disabled={collecting}
                 onClick={() => { if (!collecting) void collect(); }}
@@ -149,20 +184,42 @@ export function Conversations({inspect}:{inspect:(id:number)=>void}) {
                 <RefreshCw className={cn("size-5", collecting && "motion-safe:animate-spin")} />
               </Button>
             </TooltipTrigger>
-            <TooltipContent side="bottom">同步沟通状态</TooltipContent>
+            <TooltipContent side="bottom">普通同步，保留未读状态</TooltipContent>
           </Tooltip>
         </div>
-        <Button asChild variant="link" size="sm">
-          <a href="https://www.zhipin.com/web/geek/chat?ka=header-message" onClick={e=>{
+        {collecting && <SyncMeter progress={sync} />}
+        <Button asChild variant={collecting?"ghost":"link"} size={collecting?"icon-sm":"sm"}>
+          <a aria-label="打开 BOSS 消息列表" title="打开 BOSS 消息列表" href="https://www.zhipin.com/web/geek/chat?ka=header-message" onClick={e=>{
             e.preventDefault();
             call("open_messages").catch(e=>toast.error(String(e)));
-          }}>打开 BOSS 消息列表<ExternalLink data-icon="inline-end" /></a>
+          }}>{!collecting && "打开 BOSS 消息列表"}<ExternalLink data-icon={collecting?undefined:"inline-end"} /></a>
         </Button>
       </div>
+      <div className="flex flex-wrap items-center gap-2 px-4">
+        <AlertDialog>
+          <AlertDialogTrigger asChild><Button size="sm" variant="outline" disabled={collecting}>深度全量同步</Button></AlertDialogTrigger>
+          <AlertDialogContent>
+            <AlertDialogHeader>
+              <AlertDialogTitle>打开所有会话并加载历史？</AlertDialogTitle>
+              <AlertDialogDescription>本次会逐个打开 BOSS 会话，包括未读消息。对方可能看到已读状态。中断后可再次点击深度同步，继续补采。日常同步仍保留未读。</AlertDialogDescription>
+            </AlertDialogHeader>
+            <AlertDialogFooter>
+              <AlertDialogCancel>取消</AlertDialogCancel>
+              <AlertDialogAction disabled={collecting} onClick={()=>void collect(true)}>打开未读并同步</AlertDialogAction>
+            </AlertDialogFooter>
+          </AlertDialogContent>
+        </AlertDialog>
+        {!!audit.length && <details className="min-w-0 flex-1 text-xs">
+          <summary className="cursor-pointer">深度记录 · 已核实 {audit.filter(a=>!a.reason).length}/{audit.length}</summary>
+          <div className="mt-2 flex max-h-40 flex-col gap-2 overflow-auto" style={{overflowWrap:"anywhere"}}>
+            {audit.map((a,i)=><span key={i}>{a.name} · {a.reason || "已核实"}</span>)}
+          </div>
+        </details>}
+      </div>
       {report && <small role="status" className="px-4 text-muted-foreground">{report}</small>}
-      <div className="px-4"><InputGroup>
+      <div className="px-4"><InputGroup className="rounded-full">
         <InputGroupAddon><Search /></InputGroupAddon>
-        <InputGroupInput value={query} aria-label="搜索会话" placeholder="搜索招聘者、公司或岗位" onChange={e=>{search(e.target.value);select(undefined)}} />
+        <InputGroupInput type="search" value={query} aria-label="搜索会话" placeholder="搜索招聘者、公司或岗位" onChange={e=>{search(e.target.value);select(undefined)}} />
       </InputGroup></div>
       {error && <Alert variant="destructive"><AlertDescription>{error}</AlertDescription></Alert>}
       {!filtered ? !error && <Spinner /> : !filtered.length ? query ?
@@ -174,10 +231,10 @@ export function Conversations({inspect}:{inspect:(id:number)=>void}) {
               className="h-auto w-full min-w-0 justify-start overflow-hidden py-3 text-left" onClick={()=>{setLimit(60);select(t.id)}}>
               <RecruiterAvatar thread={t} />
               <span className="grid h-10 min-w-0 flex-1 grid-cols-[minmax(0,1fr)_auto] grid-rows-2 items-center gap-x-2 overflow-hidden" title={[t.recruiter,t.company,t.role,t.title].filter(Boolean).join(" · ")}>
-                <span className="truncate">{[t.recruiter || "招聘者",t.company,t.role].filter(Boolean).join(" · ")}</span>
-                <small className="justify-self-center whitespace-nowrap tabular-nums text-muted-foreground">{t.at ? localMinute(t.at).slice(5) : ""}</small>
+                <span className="truncate">{Array.from(new Set([t.recruiter || "招聘者",t.company,t.role].filter(Boolean))).join(" · ")}</span>
+                <small className="justify-self-end whitespace-nowrap tabular-nums text-muted-foreground" title={t.at ? localMinute(t.at).slice(0,t.dateOnly ? 10 : 16) : "未获取到消息时间"}>{t.at ? localMinute(t.at).slice(5,t.dateOnly ? 10 : 16) : "时间未知"}</small>
                 <span className="truncate text-sm text-muted-foreground">{t.preview || "暂无聊天记录"}</span>
-                {t.replyState && <Badge className="justify-self-center" title={t.incomingUnread?"收到新消息":t.replyState==="待回复"?"待我回复":"招聘方"+t.replyState} variant={t.incomingUnread?"default":"outline"}>{t.replyState}</Badge>}
+                {t.replyState && <Badge className="justify-self-end" title={t.incomingUnread?"收到新消息":t.replyState==="待回复"?"待我回复":"招聘方"+t.replyState} variant={t.incomingUnread?"default":"outline"}>{t.replyState}</Badge>}
               </span>
             </Button>)}
           </div>

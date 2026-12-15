@@ -13,6 +13,9 @@ async function api(op, data = {}, token) {
   if (!r.ok) throw Error("连接失败，请检查配对码和应用状态");
   return r.json();
 }
+function reportEvent(action) {
+  void api("extension_event",{action}).catch(()=>{});
+}
 async function connect(token) {
   if (!token || await api("ping", {}, token) !== true) throw Error("请检查配对码");
   await store.set({token, status:"已连接，请刷新职位页"});
@@ -57,35 +60,263 @@ function sync() {
   return syncing;
 }
 chrome.alarms.create("sync", { periodInMinutes: 1 });
-async function checkReload() {
+let reloadRetry, reloadCheck;
+function checkReload() {
+  if (!reloadCheck) reloadCheck = readReloadMarker().finally(() => { reloadCheck = undefined; });
+  return reloadCheck;
+}
+function retryReload(expires) {
+  if (reloadRetry || reloading || Date.now()+1500>=expires) return;
+  reloadRetry=setTimeout(()=>{
+    reloadRetry=undefined;
+    void checkReload();
+  },1500);
+}
+async function readReloadMarker() {
   try {
     const res = await fetch(chrome.runtime.getURL("dev-reload.json"), {cache:"no-store"});
     const {id,port,expires} = await res.json();
-    if (expires < Date.now() || !/^[a-f0-9-]{36}$/.test(id) || !Number.isInteger(port)) return;
+    if (!Number.isFinite(expires) || expires <= Date.now() || !/^[a-f0-9-]{36}$/.test(id) || !Number.isInteger(port)) return;
     if ((await store.get("reloadId")).reloadId === id) {
       if (reloading) return;
-      await fetch("http://127.0.0.1:" + port + "/" + id, {method:"POST"});
+      const ack = await fetch("http://127.0.0.1:" + port + "/" + id, {
+        method:"POST", redirect:"error", signal:AbortSignal.timeout(2500)
+      }).catch(()=>null);
+      if (!ack?.ok) retryReload(expires);
       return;
     }
     const {running} = await store.get("running");
-    if (busy || reloading || running) return;
+    if (reloading) return;
+    if (busy || running || checkingContacts) return retryReload(expires);
     reloading = true;
-    await store.set({reloadId:id});
-    chrome.runtime.reload();
+    try {
+      await store.set({reloadId:id});
+      chrome.runtime.reload();
+    } catch (error) {
+      await store.remove("reloadId");
+      reloading=false;
+      retryReload(expires);
+    }
   } catch {
     // The local marker exists only while make reload is waiting.
   }
 }
 let reloading = false;
-checkReload();
+const initialReload=checkReload();
+// A long scan can keep the worker out of detail_wait for several minutes.
+setInterval(() => {
+  if (listening && !reloading && !busy && !checkingContacts) void checkReload();
+}, 10000);
 chrome.runtime.onInstalled.addListener(checkReload);
 chrome.alarms.onAlarm.addListener(async () => {
   await checkReload();
   if (reloading) return;
   sync();
   listenDetails();
-  poll();
+  await restoreClosedWorkspace();
 });
+// Runs in the isolated world of the background tab.
+function contactListPage(expected,page,day) {
+  const visible=selector=>[...document.querySelectorAll(selector)].filter(n=>n.getClientRects().length);
+  if(location.href!==expected || /登录|验证|访问受限|访问过于频繁/.test(document.title) ||
+     visible(".login-dialog,.verify-wrap,.security-check,iframe[src*='captcha']").length)
+    return {blocked:true};
+  const label=visible(".active,.selected,.cur,.current,[aria-selected=true],h1,h2,h3")
+    .map(n=>n.innerText.replace(/\s/g,""))
+    .find(s=>/^(?:已沟通|沟通过)(?:的?职位|的?岗位)?(?:[（(]?[0-9,]+[）)]?)?$/.test(s));
+  if(!label) return null;
+  const history=visible(".chat-history-wrap .user-jobs-tab-nav .job-tab-count")
+    .map(n=>n.innerText.replace(/\s/g,"").match(/^累计沟通职位数量[：:]?([\d,]+)$/)?.[1]).find(Boolean);
+  const current=visible(".chat-history-wrap .options-pages .selected,.pagination .active,.page .cur,.page .active,[aria-current=page]")
+    .find(n=>/^\d+$/.test(n.innerText.trim()));
+  if(current && Number(current.innerText)!==page) return {issue:"page"};
+  const pager=history && visible(".chat-history-wrap .options-pages a");
+  if(history && (!current && (pager.length || page>1))) return {issue:"page"};
+  const count=history || label.match(/[\d,]+/)?.[0] ||
+    visible(".pagination,.page,.total,.total-count").map(n=>n.innerText.match(/共\s*([\d,]+)\s*[条个份]/)?.[1]).find(Boolean);
+  if(!count) return null;
+  const total=Number(count.replaceAll(",",""));
+  // Only the dated action is relevant. The tab count includes previous days.
+  const usage=new Set();
+  for(const line of (document.body?.innerText || "").split("\n")) {
+    const match=line.replace(/\s/g,"").match(/^(?:今日|今天)(?:已)?(?:主动)?(?:打招呼|发起沟通|主动沟通)(?:次数|人数)?[：:]?(\d{1,4})(?:次|人|个)?(?:\/150)?$/);
+    if(match) usage.add(Number(match[1]));
+  }
+  function greeting(card) {
+    const lines=(card.innerText||"").split("\n").map(s=>s.replace(/\s/g,""));
+    const incoming=lines.some(s=>/^(?:对方|BOSS|招聘者)(?:主动|发起|先)/i.test(s));
+    const date=card.querySelector(".communicate-time,.communication-time,.greet-time,.greeting-time,.contact-time")?.innerText?.trim();
+    if(date && /^(?:今天|今日|昨天|昨日|前天|刚刚|\d+分钟前|\d{1,2}:\d{2}|(?:\d{4}[-/.年])?\d{1,2}[-/.月]\d{1,2}日?)(?:\s+\d{1,2}:\d{2})?$/.test(date))
+      lines.push(date.replace(/\s/g,"")+"沟通过");
+    for(const line of lines) {
+      if(/回复|活跃|最近沟通|最后沟通|更新|发布/.test(line)) continue;
+      const match=line.match(/^(?:我|你|本人|对方|BOSS)?(?:于|在)?(今天|今日|昨天|昨日|前天|刚刚|\d+分钟前|(?:\d{4}[-/.年])?\d{1,2}[-/.月]\d{1,2}日?|\d{1,2}:\d{2})(?:\d{1,2}:\d{2})?(?:我|你|本人|对方|BOSS)?(?:已|主动|首次|发起|首次发起)?(?:沟通(?:过|了)?|打招呼|打了招呼)$/i)
+        || line.match(/^(?:首次沟通|发起沟通|打招呼|主动沟通)(?:时间)?[：:]?(今天|今日|昨天|昨日|前天|刚刚|\d+分钟前|(?:\d{4}[-/.年])?\d{1,2}[-/.月]\d{1,2}日?|\d{1,2}:\d{2})(?:\d{1,2}:\d{2})?$/);
+      if(!match) continue;
+      const stamp=match[1];
+      let today=/^(今天|今日|刚刚|\d+:)/.test(stamp);
+      if(stamp.endsWith("分钟前")) {
+        const minutes=(Date.now()+28800000)%86400000/60000;
+        if(parseInt(stamp,10)+1>minutes) return null;
+        today=true;
+      }
+      if(/[年月./-]/.test(stamp)) {
+        const parts=stamp.match(/\d+/g).map(v=>v.padStart(2,"0"));
+        today=day.endsWith(parts.join("-"));
+      }
+      return !today ? "older" : incoming || /对方|BOSS/i.test(line) ? "incoming" : "today";
+    }
+    return null;
+  }
+  const dates=Object.create(null),cards=new Map();
+  for(const link of visible('a[href*="/job_detail/"]')) {
+    if(link.closest("aside,.sider,.sider-recommend,.recommend-list,.similar-job,.job-detail-container")) continue;
+    // The link can itself be a nested card, with the company and date in a sibling.
+    const card=history ? link.closest(".chat-history-wrap .user-jobs-ul li.item-boss") :
+      link.closest(".job-card-wrapper,.job-card-wrap,.job-item,.job-list li,.job-list-box li") ||
+      link.closest(".job-card-box,.job-card-container,.job-card");
+    if(!card || /立即沟通/.test(card.innerText)) continue;
+    const id=link.href.match(/^https:\/\/www\.zhipin\.com\/job_detail\/([\w-]{1,128})\.html(?:[?#]|$)/)?.[1];
+    if(!id || cards.has(id)) continue;
+    const text=selector=>card.querySelector?.(selector)?.innerText?.trim() || "";
+    const title=text(".job-name-text") || text(".job-name,.job-title,.position-name") || link.title?.trim() || "";
+    const company=text(".company-info b a,.company-name,.company-title,.brand-name,.company-info h3,.boss-name .company");
+    const name=text(".info-header h3.name span:first-child,.boss-name,.recruiter-name,.boss-info .name-text,.job-boss-info .name-text");
+    const recruiterName=name===company ? "" : name;
+    const boss=card.dataset?.bossId || card.querySelector?.("[data-boss-id]")?.dataset.bossId;
+    dates[id]=greeting(card);
+    cards.set(id,{key:id,contacted:true,contactCard:{title,company,recruiterName,boss,
+      salary:text(".salary,.job-salary") || text(".job-info p.gray").split(/\s/)[0],
+      location:text(".job-area,.job-location,.job-name .location em")}});
+
+  }
+  if(!Number.isSafeInteger(total) || cards.size>total || (total && !cards.size)) return null;
+  if(!total && !visible(".job-list-empty,.job-empty,.empty,.empty-box,.no-data").some(n=>/暂无|没有|空空/.test(n.innerText))) return null;
+  if(history) {
+    const rows=visible(".chat-history-wrap .user-jobs-ul li.item-boss");
+    if(rows.length!==cards.size) return {issue:"cards"};
+    const lastPage=Math.max(1,...pager.map(n=>Number(n.innerText.trim())||0));
+    const next=current?.nextElementSibling;
+    const end=next?.matches(".disabled,[disabled],[aria-disabled=true]") || (!pager.length && total===cards.size);
+    if(end ? lastPage>page : lastPage<=page) return {issue:"pager"};
+    return {jobs:[...cards.values()],total,end,history:true,dates,usage:usage.size===1?[...usage][0]:null};
+  }
+  const end=visible(".pagination .next,.page .next,[aria-label=下一页]")
+    .some(n=>n.matches(".disabled,[disabled],[aria-disabled=true]"));
+  return {jobs:[...cards.values()],total,end,dates,usage:usage.size===1?[...usage][0]:null};
+}
+
+let checkingContacts=false;
+async function checkContacts(automatic=false, startup=false) {
+  if(checkingContacts) return;
+  checkingContacts=true;
+  const seen=new Set();
+  let total,tab,url,dated=true,older=false,reported=false,missing=0;
+  const at=Date.now(),day=new Date(at+28800000).toISOString().slice(0,10);
+  let page=0,stage="connect",samples=0;
+  const todayKeys=new Set();
+  const publish=async used=>{
+    if(reported || !Number.isInteger(used) || used<0 || used>150) return;
+    // An older desktop can still accept the ordinary job pages.
+    reported=await api("greeting_usage",{day,at,used}).catch(()=>false)===true;
+  };
+  const report=(label,running=false)=>store.set({contactProgress:{label,until:running?Date.now()+30000:0}});
+  const owned=async()=>{
+    const current=await chrome.tabs.get(tab.id);
+    return current.windowId===tab.windowId && !current.pinned &&
+      current.url===url && !current.pendingUrl;
+  };
+  try {
+    if(!automatic) await report("正在读取已沟通岗位…",true);
+    const {token}=await store.get("token");
+    if(!token || await api("ping",{},token)!==true) throw Error("请先连接 Applyst");
+    const reuse=automatic && !!(await chrome.storage.session.get("managedTabs")).managedTabs?.contacts;
+    for(page=1;page<=500;page++) {
+      stage="navigate";samples=0;
+      const next="https://www.zhipin.com/web/geek/recommend?tab=1&page="+page+"&tag=5";
+      if(tab && !await owned()) throw Error("核对标签页已变化");
+      tab=await workspaceTab(next,"contacts",true,reuse || (automatic && page>1));
+      if(!tab) return;
+      url=next;
+      let data,previous;
+      stage="load";
+      for(let i=0;i<24;i++) {
+        await sleep(500);
+        const current=await chrome.tabs.get(tab.id);
+        if(deniedTabs.has(tab.id)) throw Error("访问受限，请检查专窗");
+        if(current.pendingUrl || current.status!=="complete") continue;
+        if(!await owned()) throw Error("请检查登录或核对标签页");
+        samples++;
+        stage="extract";
+        const [frame]=await chrome.scripting.executeScript({target:{tabId:tab.id},func:contactListPage,args:[url,page,day]});
+        const result=frame?.result;
+        if(result?.blocked) throw Error("请检查登录或验证状态");
+        stage=result?.issue || (result?"unstable":"structure");
+        if(result && !result.issue && JSON.stringify(result)===previous) {data=result;break}
+        previous=JSON.stringify(result);
+      }
+      if(!data) throw Error("无法确认已沟通列表或总数");
+      total??=data.total;
+      const fresh=data.jobs.filter(job=>!seen.has(job.key));
+      stage=total!==data.total ? "total" : "duplicate";
+      if(total!==data.total || seen.size+fresh.length>total || (total && !fresh.length))
+        throw Error("列表变化或分页重复，请重新核对");
+      if(fresh.length) {
+        if(startup) fresh[0].contactReceipt=true;
+        stage="save";
+        const receipt=await api("jobs",fresh,token);
+        if(startup) {
+          if(!Number.isInteger(receipt?.imported)) throw Error("缺少桌面端岗位回执");
+          missing+=fresh.length-receipt.imported;
+        }
+      }
+      for(const job of data.jobs) {
+        const date=data.dates[job.key];
+        if(!date || seen.has(job.key) || (older && date!=="older")) dated=false;
+        if(date==="today") todayKeys.add(job.key);
+        if(date==="older") older=true;
+        seen.add(job.key);
+      }
+      stage="summary";
+      // The cumulative count can include jobs that are no longer accessible.
+      const done=data.history ? data.end : seen.size===total;
+      if(page===1 && data.usage!=null) await publish(data.usage);
+      else if(dated && (done || (automatic && older)) && (!data.end || done)) await publish(todayKeys.size);
+      if(automatic) {
+        if(reported || !dated || done || older || data.end || page>=10) {reportEvent("contacts");return;}
+        continue;
+      }
+      await report((done?"核对完成":"第 "+page+" 页")+" · 平台累计 "+total+" 个，已识别 "+seen.size+" 个岗位",!done);
+      if(done) {
+        if(startup) {
+          await api("extension_event",{action:"contactSummary",total,seen:seen.size,imported:seen.size-missing,verified:reported});
+          if(missing) await report("已核对全部 "+seen.size+" 个岗位 · "+missing+" 个岗位信息不全或招聘者冲突");
+        } else reportEvent("contacts");
+        await chrome.storage.session.set({contactPaused:false,sitePaused:false,lastContact:Date.now()});
+        return true;
+      }
+      if(data.end) throw Error("已到末页，部分岗位缺少编号");
+    }
+    throw Error("达到分页上限");
+  } catch(error) {
+    // Closing the window interrupts the scan, but is not a platform restriction.
+    const closed=tab && !await chrome.windows.get(tab.windowId).catch(()=>null);
+    if(!closed && (!startup || /登录|验证|访问受限/.test(error.message)))
+      await chrome.storage.session.set({contactPaused:true, ...(/登录|验证|访问受限/.test(error.message)?{sitePaused:true}:{})});
+    const code=closed ? "closed" : error.message==="访问受限，请检查专窗" ? "restricted" :
+      error.message==="请检查登录或验证状态" ? "login" :
+      /标签页/.test(error.message) ? "changed" : page>500 ? "limit" :
+      error.message==="已到末页，部分岗位缺少编号" ? "short" : stage;
+    await api("extension_event",{action:"contactFailed",code,page,seen:seen.size,total,samples,
+      elapsed:Date.now()-at,mode:startup?"startup":automatic?"auto":"manual"}).catch(()=>{});
+    await report("核对中止 · 已提交 "+seen.size+" 个岗位 · "+error.message);
+    return false;
+  } finally {
+    checkingContacts=false;
+    if (typeof checkReload==="function") await checkReload();
+  }
+}
+
 chrome.runtime.onMessage.addListener((m, s, reply) => {
   (async () => {
     if (m.jobs && s.tab) {
@@ -93,12 +324,8 @@ chrome.runtime.onMessage.addListener((m, s, reply) => {
       await store.set({ ["pending-" + crypto.randomUUID()]: m.jobs });
       return sync();
     }
-    if (s.tab && m.op === "tick") {
-      await checkReload();
-      listenDetails();
-      return poll();
-    }
     if (s.tab) return;
+    if (m.op === "checkContacts") return inWorkspace(()=>checkContacts());
     if (m.op === "pair") {
       await connect(m.token);
     }
@@ -110,9 +337,9 @@ chrome.runtime.onMessage.addListener((m, s, reply) => {
 let busy = false, listening = false;
 async function logDetail(start, batch, diagnostic, item, failure) {
   const reasons = {
-    login:"疑似登录页", verify:"疑似验证页", redirect:"目标岗位不符",
+    login:({redirect:"已跳转至登录页",dialog:"岗位页显示登录弹窗",form:"岗位页显示登录表单",title:"页面标题提示登录"})[diagnostic.signal] || "疑似登录页", verify:"疑似验证页", redirect:"目标岗位不符",
     timeout:"请求超时", network:"网络请求失败", parse:"未解析到岗位",
-    read:"已解析", page:"页面未响应", unknown:"旧版页面未提供诊断",
+    read:"已解析", sync:"岗位保存失败", page:"页面未响应", unknown:"旧版页面未提供诊断",
     unavailable:"岗位不可访问", http:({403:"拒绝访问",429:"请求限流",401:"需要登录"})[diagnostic.http] || "HTTP 错误",
   };
   const fields = {location:"城市", experience:"经验", salary:"薪资", description:"JD"};
@@ -146,15 +373,160 @@ function sameSearch(actual, expected) {
   return (a.get("query") || "") === (b.get("query") || "") &&
     (!b.has("city") || a.get("city") === b.get("city"));
 }
+// Serialize setup so simultaneous requests never allocate two windows.
+let setupTail=Promise.resolve();
+function workspaceTab(url,kind="delivery",refresh=false,existingOnly=false) {
+  return queueSetup(()=>prepareTab(url,kind,refresh,existingOnly));
+}
+function belongs(tab,saved) {
+  if(!tab || tab.id!==saved.id || tab.windowId!==saved.windowId || tab.pinned) return false;
+  const matches=value=>{
+    if(!value) return false;
+    const actual=new URL(value), expected=new URL(saved.url);
+    if(actual.origin!==expected.origin || actual.pathname!==expected.pathname) return false;
+    if(expected.pathname==="/web/geek/recommend") return actual.search===expected.search;
+    if(expected.pathname==="/web/geek/job") return sameSearch(value,saved.url);
+    return true;
+  };
+  return matches(tab.url) && (!tab.pendingUrl || matches(tab.pendingUrl));
+}
+async function checkTabReady(tab,detail=false) {
+  if(deniedTabs.has(tab.id)) throw Error("访问受限，请检查专窗");
+  if(tab.pendingUrl || tab.status==="loading") throw Error("专窗正在加载");
+  if(detail) {
+    const prompt=await chrome.tabs.sendMessage(tab.id,{checkDetailLogin:true}).catch(()=>null);
+    if(prompt?.signal) throw Object.assign(Error("请在专窗登录 BOSS"),{loginSignal:prompt.signal});
+    // Older or disconnected content scripts retain the conservative check.
+    detail=prompt?.checked===true;
+  }
+  const [state]=await chrome.scripting.executeScript({target:{tabId:tab.id},args:[detail],func:checked=>({
+    blocked:/安全验证|访问验证|验证码|访问受限|访问过于频繁/.test(document.title) ||
+      !!document.querySelector(".verify-wrap,.security-check,iframe[src*='captcha']") ||
+      (!checked && (/登录/.test(document.title) || !!document.querySelector(".login-dialog"))),
+    draft:[...document.querySelectorAll("#chat-input,.chat-input textarea,.chat-input [contenteditable=true]")]
+      .some(el=>(el.value||el.innerText||"").trim())
+  })});
+  if(state?.result?.blocked) throw Error("请检查专窗登录或验证状态");
+  if(!state?.result || state.result.draft) throw Error("请检查专窗验证或未发送草稿");
+}
+async function prepareTab(url,kind,refresh,existingOnly) {
+  const storage=chrome.storage.session;
+  const {managedTabs={},applystWorkspace:legacy}=await storage.get(["managedTabs","applystWorkspace"]);
+  if(!Object.keys(managedTabs).length && legacy) {
+    managedTabs[legacy.url.includes("/web/geek/chat")?"chat":"delivery"]=legacy;
+  }
+  let windowId,tab;
+  for(const [role,saved] of Object.entries(managedTabs)) {
+    const current=await chrome.tabs.get(saved.id).catch(()=>null);
+    if(current && !current.pinned && current.windowId===saved.windowId &&
+       current.pendingUrl===saved.url && (!current.url || current.url==="about:blank")) {
+      if(role===kind) throw Error("专窗正在加载");
+      windowId=current.windowId;
+      continue;
+    }
+    if(!belongs(current,saved)) {
+      if(current && current.windowId===saved.windowId && !current.pinned &&
+         /login|passport|captcha|verify|security/.test(current.url || "")) throw Error("请检查专窗登录或验证状态");
+      if(existingOnly && role===kind) return null;
+      delete managedTabs[role];
+      continue;
+    }
+    windowId=current.windowId;
+    if(role===kind) tab=current;
+  }
+  if(tab) {
+    await checkTabReady(tab,kind==="detail");
+    if(!belongs(await chrome.tabs.get(tab.id),managedTabs[kind])) throw Error("专窗已变化");
+    if(existingOnly && tab.active && (await chrome.windows.get(tab.windowId)).focused) return null;
+    if(refresh || (kind!=="chat" && tab.url!==url)) {
+      responseStatus.delete(tab.id);
+      await chrome.tabs.update(tab.id,{url});
+    }
+  } else if(windowId!==undefined) {
+    tab=await chrome.tabs.create({windowId,url,active:false});
+  } else {
+    if(existingOnly) return null;
+    const win=await chrome.windows.create({url,type:"normal",focused:false});
+    reportEvent("opened");
+    tab=win.tabs?.[0] || (await chrome.tabs.query({windowId:win.id}))[0];
+  }
+  if(!tab?.id) throw Error("无法创建专窗标签");
+  managedTabs[kind]={id:tab.id,windowId:tab.windowId,url};
+  await storage.set({managedTabs});
+  if(legacy) await storage.remove("applystWorkspace");
+  return tab;
+}
+// Only a whole-window close requests recovery. Session storage survives MV3 suspension.
+function queueSetup(action) {
+  const task=setupTail.then(action);
+  setupTail=task.catch(()=>{});
+  return task;
+}
+async function rememberWindowClose(windowId) {
+  const storage=chrome.storage.session;
+  const {managedTabs={},contactPaused}=await storage.get(["managedTabs","contactPaused"]);
+  const roles=Object.keys(managedTabs).filter(role=>managedTabs[role].windowId===windowId);
+  if(!roles.length || contactPaused || reloading) return;
+  const recovery={windowId,after:Date.now()+3000,chat:roles.includes("chat"),contacts:roles.includes("contacts")};
+  reportEvent("closed");
+  await storage.set({workspaceRecovery:recovery});
+  setTimeout(restoreClosedWorkspace,3000);
+}
+async function restoreClosedWorkspace() {
+  const storage=chrome.storage.session;
+  const {workspaceRecovery:request}=await storage.get("workspaceRecovery");
+  if(!request || reloading || Date.now()<request.after) return;
+  try {
+    const {token}=await store.get("token");
+    if(!token || await api("ping",{},token)!==true) return;
+    await queueSetup(async()=>{
+      const {workspaceRecovery,managedTabs={},contactPaused}=await storage.get(["workspaceRecovery","managedTabs","contactPaused"]);
+      if(!workspaceRecovery || workspaceRecovery.windowId!==request.windowId ||
+          workspaceRecovery.after!==request.after || reloading) return;
+      if(contactPaused || !Object.values(managedTabs).some(t=>t.windowId===request.windowId)) {
+        await storage.remove("workspaceRecovery");
+        return;
+      }
+      // Never revisit a delivery URL or replay a search, click or message scan.
+      if(request.chat) await prepareTab("https://www.zhipin.com/web/geek/chat?ka=header-message","chat",false,false);
+      if(request.contacts) {
+        await prepareTab("https://www.zhipin.com/web/geek/recommend?tab=1&page=1&tag=5","contacts",false,false);
+        await storage.set({lastContact:Date.now()});
+      }
+      if(!request.chat && !request.contacts) await prepareTab(listUrl,"list",false,false);
+      await storage.remove("workspaceRecovery");
+      reportEvent("restored");
+    });
+  } catch {
+    // The minute alarm retries after the desktop reconnects.
+  }
+}
+chrome.windows.onRemoved.addListener(windowId=>{
+  void queueSetup(()=>rememberWindowClose(windowId)).catch(()=>{});
+});
 const slots = {};
+const deniedTabs=new Set();
+const responseStatus=new Map();
 chrome.tabs.onRemoved.addListener(id => {
-  if (slots.detail?.id === id && !slots.detail.denied) delete slots.detail;
+  deniedTabs.delete(id);
+  responseStatus.delete(id);
+  for(const [kind,slot] of Object.entries(slots)) {
+    if(slot.id===id && !slot.denied) delete slots[kind];
+  }
 });
 const matchesPage = (url, expected) => expected === listUrl
   ? /^https:\/\/www\.zhipin\.com\/web\/geek\/jobs?\/?(?:[?#]|$)/.test(url)
   : url?.split(/[?#]/)[0] === expected;
 
 chrome.webRequest.onHeadersReceived.addListener(event => {
+  if(event.type==="main_frame" && event.tabId>=0) responseStatus.set(event.tabId,event.statusCode);
+  if(event.tabId>=0 && [401,403,429].includes(event.statusCode)) {
+    deniedTabs.add(event.tabId);
+    void chrome.storage.session.get("managedTabs").then(({managedTabs={}})=>{
+      if(Object.values(managedTabs).some(t=>t.id===event.tabId))
+        return chrome.storage.session.set({contactPaused:true});
+    });
+  } else if(event.type==="main_frame" && event.statusCode===200) deniedTabs.delete(event.tabId);
   for (const slot of Object.values(slots)) {
     if (slot.id !== event.tabId) continue;
     if (event.type === "main_frame" || [401,403,429].includes(event.statusCode))
@@ -165,34 +537,21 @@ chrome.webRequest.onHeadersReceived.addListener(event => {
 
 async function owned(slot) {
   const tab = await chrome.tabs.get(slot.id).catch(()=>null);
-  return tab && tab.windowId === slot.windowId &&
+  return tab && !tab.pinned && tab.windowId === slot.windowId &&
     slot.matches(tab.url,slot.url) && (!tab.pendingUrl || slot.matches(tab.pendingUrl,slot.url));
 }
-async function release(kind, keep = false) {
-  const slot = slots[kind];
-  if (!slot) return;
+async function release(kind) {
+  // End the scan, retaining the tab for the next request.
   delete slots[kind];
-  if (!keep && !slot.denied && await owned(slot))
-    await chrome.tabs.remove(slot.id).catch(()=>{});
 }
-async function navigate(kind, url) {
-  let slot = slots[kind];
-  if (!slot) {
-    const win = await chrome.windows.create({type:"popup",focused:false,url:"about:blank"});
-    const tab = win.tabs?.[0] || (await chrome.tabs.query({windowId:win.id}))[0];
-    if (!tab?.id) throw Error("missing tab");
-    slot = slots[kind] = {id:tab.id,windowId:win.id};
-  } else if (slot.denied || !await owned(slot)) {
-    throw Error("page changed");
-  }
-  slot.url = url;
-  slot.matches = kind === "lookup" || kind === "list" ? sameSearch : matchesPage;
-  slot.http = null;
-  await chrome.tabs.update(slot.id,{url});
-  return slot;
+async function navigate(kind,url) {
+  const role=kind==="lookup"?"list":kind;
+  const tab=await workspaceTab(url,role,true);
+  return slots[kind]={id:tab.id,windowId:tab.windowId,url,http:responseStatus.get(tab.id),
+    matches:role==="list"?sameSearch:matchesPage};
 }
-function blocked(reason, http) {
-  return {blocked:true,diagnostic:{reason,http,redirected:reason==="redirect"}};
+function blocked(reason, http, signal) {
+  return {blocked:true,diagnostic:{reason,http,signal,redirected:reason==="redirect" || signal==="redirect"}};
 }
 async function rendered(kind, url) {
   const once = kind === "lookup";
@@ -201,24 +560,35 @@ async function rendered(kind, url) {
     return blocked("redirect");
   try {
     const slot = kind === "list" && slots.list || await navigate(kind,url);
-    let partial, completeAt;
+    let partial, completeAt, pendingLogin;
     for (let i=0;i<24;i++) {
       await sleep(500);
-      if (slot.denied) return blocked("http",slot.denied);
+      if (slot.denied || deniedTabs.has(slot.id)) return blocked("http",slot.denied || responseStatus.get(slot.id));
       const tab = await chrome.tabs.get(slot.id);
-      if (tab.windowId !== slot.windowId) return blocked("page");
+      if (tab.pinned || tab.windowId !== slot.windowId) return blocked("page");
       if (tab.pendingUrl || tab.status !== "complete") continue;
       if (!slot.matches(tab.url,url)) {
         const path = tab.url && new URL(tab.url).pathname || "";
-        return blocked(/login|passport/.test(path) ? "login" :
-          /verify|captcha|security/.test(path) ? "verify" : "redirect",slot.http);
+        if (/^\/(?:web\/\w+\/)?(?:login|passport)(?:[/.\-]|$)/i.test(path) ||
+            /^(?:login|passport)\./i.test(new URL(tab.url).hostname)) return blocked("login",slot.http,"redirect");
+        return blocked(/verify|captcha|security/.test(path) ? "verify" : "redirect",slot.http);
       }
       if (!list && [404,410].includes(slot.http))
         return {unavailable:true,diagnostic:{reason:"unavailable",http:slot.http}};
       if (slot.http >= 400) return blocked("http",slot.http);
       const item = await chrome.tabs.sendMessage(slot.id,list ? {scan:true,once} : {renderedDetail:url})
         .catch(()=>null);
-      if (item?.blocked) return blocked(item.diagnostic.reason,slot.http);
+      if (!list && item?.blocked && item.diagnostic?.reason==="login") {
+        // Confirm against the same loaded document, without navigating or submitting anything.
+        const login=blocked("login",slot.http,item.diagnostic.signal);
+        if (pendingLogin) return login;
+        pendingLogin=login;
+        partial=completeAt=undefined;
+        continue;
+      }
+      if (item?.blocked) return blocked(item.diagnostic?.reason || "verify",slot.http);
+      if (pendingLogin && !item?.title) continue;
+      pendingLogin=undefined;
       if (list && item?.scanned && (!once || Array.isArray(item.jobs))) {
         if (once && (slot.denied || !await owned(slot))) return blocked("page");
         return item;
@@ -244,15 +614,81 @@ async function rendered(kind, url) {
         if (completeAt !== undefined && (partial.exchanged === true || i - completeAt >= 3)) return partial;
       }
     }
-    return partial || blocked("timeout",slot.http);
-  } catch {
+    return pendingLogin || partial || blocked("timeout",slot.http);
+  } catch (error) {
+    if(error.loginSignal) return blocked("login",undefined,error.loginSignal);
+    if(error.message==="请检查专窗登录或验证状态" || error.message==="访问受限，请检查专窗") return blocked("verify");
     return slots[kind]?.denied ? blocked("http",slots[kind].denied) : blocked("page");
   }
 }
-async function halt(kind) {
-  await store.set({detailAfter:Date.now()+60000,status:"采集已停止，请检查专用窗口、登录或验证状态"});
-  await release(kind,true);
-  await api("discovery",{enabled:false,blocked:true});
+async function halt(kind,diagnostic={}) {
+  const restricted=["login","verify"].includes(diagnostic.reason) || [401,403,429].includes(diagnostic.http);
+  const stopDiscovery=kind==="list" || restricted;
+  const status=restricted ? "采集暂停，请检查专窗登录、验证或访问限制" :
+    kind==="detail" ? "岗位详情读取失败，请检查专窗" : "列表读取失败，请检查专窗";
+  await release(kind);
+  await store.set({detailAfter:Date.now()+60000,status}).catch(()=>{});
+  if(restricted) await chrome.storage.session.set({contactPaused:true,sitePaused:true}).catch(()=>{});
+  if(stopDiscovery) {
+    reportEvent("blocked");
+    await api("discovery",{enabled:false,blocked:true,reason:diagnostic.reason,http:diagnostic.http}).catch(()=>{});
+  }
+  return restricted;
+}
+
+async function processDetail(task) {
+  const url=task.url || task, now=Date.now();
+  let diagnostic={reason:"page"}, failure="", valid=false, item={}, restricted=false;
+  try {
+    try {
+      await store.set({detailAfter:now+5000});
+      const response=await rendered("detail",url);
+      ({diagnostic={reason:"unknown"},...item}=response || {});
+      if(item.blocked) {
+        restricted=await halt("detail",diagnostic);
+      } else if(item.unavailable) {
+        await store.set({status:"岗位不可访问，已跳过"}).catch(()=>{});
+      } else if(item.title && url.endsWith("/"+item.key+".html")) {
+        failure="岗位同步失败";
+        await api("jobs",[item]);
+        failure="";
+        valid=true;
+      } else {
+        await store.set({status:"未读取到岗位详情"}).catch(()=>{});
+      }
+    } catch {
+      diagnostic={reason:failure ? "sync" : "page"};
+      item={blocked:true};
+    }
+    if(task.ticket) {
+      const receipt={ticket:task.ticket,unavailable:!!item.unavailable,
+        result:item.blocked ? "blocked" : valid ? "read" : "empty",
+        reason:diagnostic.reason,http:diagnostic.http};
+      try {
+        await api("detail_done",receipt);
+      } catch(error) {
+        failure="回执失败";
+        throw error;
+      }
+    }
+    return restricted;
+  } finally {
+    reportEvent(valid?"detail":"detailFailed");
+    await logDetail(now,!!task.ticket,diagnostic,valid && item,failure).catch(()=>{});
+    await release("detail");
+    if(task.ticket && !failure && !item.blocked) await sleep(1500);
+  }
+}
+
+// Called only between complete chat reads, while the worker already owns the workspace.
+async function detailDuringChat() {
+  const {detailAfter=0}=await store.get("detailAfter");
+  if(Date.now()<detailAfter || reloading) return;
+  if(await scanRecommendations()) return true;
+  const task=await api("detail",{manualOnly:true,receipts:true});
+  if(!task) return;
+  if(await processDetail(task)) throw Error("blocked");
+  return true;
 }
 // Serialize navigation and the entire observation period, including the send receipt.
 let workspaceTail = Promise.resolve();
@@ -261,53 +697,70 @@ function inWorkspace(fn) {
   workspaceTail = task.catch(()=>{});
   return task;
 }
-async function workspaceTab(url) {
-  const storage = chrome.storage.session;
-  const {applystWorkspace: saved} = await storage.get("applystWorkspace");
-  let tab;
-  if (saved) {
-    const current = await chrome.tabs.get(saved.id).catch(()=>null);
-    const owned = value => {
-      if (!value) return false;
-      const location = new URL(value);
-      const expected = new URL(saved.url);
-      return location.origin===expected.origin && location.pathname===expected.pathname;
-    };
-    if (current && current.windowId===saved.windowId && !current.pinned &&
-        owned(current.url) && (!current.pendingUrl || owned(current.pendingUrl))) {
-      // Preserve any verification page or unsent text the user has entered.
-      const [state] = await chrome.scripting.executeScript({
-        target:{tabId:current.id},func:()=>({
-          blocked:/安全验证|访问验证|验证码|登录|访问受限/.test(document.title) ||
-            !!document.querySelector(".verify-wrap,.security-check,iframe[src*='captcha']"),
-          draft:[...document.querySelectorAll("#chat-input,.chat-input textarea,.chat-input [contenteditable=true]")]
-            .some(el=>(el.value||el.innerText||"").trim())
-        })
-      });
-      if (!state?.result || state.result.blocked || state.result.draft) throw Error("请检查专窗验证或未发送草稿");
-      tab = await chrome.tabs.update(current.id,saved.url===url ? {active:true} : {active:true,url});
-    }
-  }
-  if (!tab) {
-    const win=await chrome.windows.create({url,type:"normal",focused:false});
-    tab=win.tabs?.[0];
-    if (!tab) throw Error("无法创建专窗");
-  }
-  await storage.set({applystWorkspace:{id:tab.id,windowId:tab.windowId,url}});
-  return tab;
-}
 const CHAT_INTERVAL_MS=500;
-async function collectMessages(ticket,targets,allThreads=false) {
+async function collectMessages(ticket,targets,allThreads=false,checkDetail,deep=false) {
+  const timed=new Set();
+  let seenRows=0, stop, expected=0;
+  const startedAt=Date.now();
+  let probes=0,maxRows=0,scrollHeight=0,viewport=0;
+  const stats=()=>({probes,maxRows,scrollHeight,viewport,elapsed:Date.now()-startedAt,expected});
+  const absent=new Set(targets.filter(t=>t.missingBody).map(t=>t.pendingRef));
   const done=new Set(), unchanged=new Set(), unread=new Set();
+  // Piggyback counters on existing receipts so progress does not generate site visits.
+  const submit=data=>api("messages_done",{ticket,partial:true,jobs:[],seenRows,expected,
+    processed:done.size+unchanged.size,...data});
+  // A larger history can arrive after the most recent bubbles have stabilized.
+  // Leave a short quiet period after each growth, bounded by the scan timeout.
+  function historyProbe() {
+    let height=allThreads ? 0 : undefined, changed=0;
+    return {
+      get height(){return height},
+      waiting(value) {
+        if(!allThreads || !value) return false;
+        if(value>height) {height=value;changed=Date.now();}
+        return Date.now()-changed<2000;
+      }
+    };
+  }
+  async function saveThread(thread,tab,read) {
+    const messages=thread.chat?.messages || [];
+    let result;
+    for(let i=0;i===0 || i+1<messages.length;i+=49) {
+      result=await submit({checkPosition:i+50>=messages.length,
+        thread:{...thread,chat:thread.chat && {...thread.chat,messages:messages.slice(i,i+50)}}});
+    }
+    if(!result?.needsPosition || thread.unread) return;
+    if(!thread.title) {reportEvent("positionMissing");return;}
+    const detail=await readPosition(thread,tab,read);
+    if(detail==="positionControl") {reportEvent("positionControl");return;}
+    if(!detail) {reportEvent("reverseFailed");return;}
+    await submit({position:{ref:thread.ref,detail}});
+  }
   let indexed=false;
-  const progress=(jobs=[],rows=0)=>api("messages_done",{ticket,partial:true,jobs,rows,clicked:true,panel:!!jobs.length});
+  const progress=(jobs=[],rows=0,confirmedRef)=>submit({jobs,rows,confirmedRef,clicked:true,panel:!!jobs.length});
   try {
-    const tab=await workspaceTab("https://www.zhipin.com/web/geek/chat?ka=header-message");
-    const read=async options=>{
+    const tab=await workspaceTab("https://www.zhipin.com/web/geek/chat?ka=header-message","chat",allThreads);
+    // A hidden tab may never deliver the list's intersection callbacks.
+    // Activate only our own tab in the managed window. Do not focus the window.
+    const activateChat=async()=>{
       const current=await chrome.tabs.get(tab.id);
-      if(!/^https:\/\/www\.zhipin\.com\/web\/geek\/chat\/?(?:[?#]|$)/.test(current.url)) throw Error();
-      const page=await chrome.tabs.sendMessage(tab.id,{collectMessages:true,...options});
-      if(!page || page.blocked || !Array.isArray(page.jobs)) throw Error("blocked");
+      if(current.windowId!==tab.windowId || current.pinned) throw Error("window");
+      if(current.active===false) await chrome.tabs.update(tab.id,{active:true});
+    };
+    await activateChat();
+    const read=async options=>{
+      const current=await chrome.tabs.get(tab.id).catch(()=>null);
+      if(!current) throw Error("window");
+      if(deniedTabs.has(tab.id) || [current.url,current.pendingUrl].some(url=>
+        /^https?:\/\/(?:login\.|passport\.|www\.zhipin\.com\/(?:web\/)?(?:passport|login|verify|captcha|security)(?:[/?#]|$))/i.test(url||"")) ||
+        /安全验证|访问验证|访问受限/.test(current.title||"")) throw Error("blocked");
+      if(current.pendingUrl || current.pinned || current.windowId!==tab.windowId || !/^https:\/\/www\.zhipin\.com\/web\/geek\/chat\/?(?:[?#]|$)/.test(current.url)) throw Error("window");
+      const page=await chrome.tabs.sendMessage(tab.id,{collectMessages:true,...options}).catch(error=>{
+        if(options.reset) throw error;
+        throw Error("channel");
+      });
+      if(page?.blocked) throw Error("blocked");
+      if(!page || !Array.isArray(page.jobs)) throw Error("channel");
       return page;
     };
     for(let i=0;i<15;i++){
@@ -320,19 +773,59 @@ async function collectMessages(ticket,targets,allThreads=false) {
     if(!ready?.safeUnread || (allThreads && !ready.allThreads)) {
       await chrome.tabs.reload(tab.id);
       await sleep(1500);
-      const fresh=await read({reset:true});
-      if(!fresh.safeUnread || (allThreads && !fresh.allThreads)) throw Error("请刷新私信页");
+      ready=await read({reset:true});
+      if(!ready.safeUnread || (allThreads && !ready.allThreads)) throw Error("请刷新私信页");
     }
+    if(deep && !(allThreads && ready.deepCapable && ready.twoPass && ready.backfillUp)) throw Error("channel");
+    const retries=new Set();
+    let listOnly=!!(ready.twoPass && allThreads);
     let previous="", stillSince=0, lastHeartbeat=Date.now();
     let next=Math.min(Date.now()+CHAT_INTERVAL_MS,(await chrome.storage.session.get("nextChatClick")).nextChatClick||0);
-    let scrolling=true, stillLoading=0;
+    let scrolling=true, stillLoading=0, returning=false, hold=false;
+    let lastProgress=Date.now(), furthest=-1, checkAfter=0;
+    const unreadRefs=new Set();
+    let sampled=false, probedAt=-1, retriedAt=-1, partialList=false;
     while(true) {
       await sleep(Math.max(scrolling ? 500 : 0,next-Date.now()));
+      if(!deep && checkDetail && Date.now()>=checkAfter) {
+        const before=Date.now();
+        if(await checkDetail()) {
+          // Time spent on a different tab is not evidence that the chat list has stalled.
+          const elapsed=Date.now()-before;
+          lastProgress+=elapsed;
+          if(stillSince) stillSince+=elapsed;
+          if(stillLoading) stillLoading+=elapsed;
+          await progress();
+          lastHeartbeat=Date.now();
+        }
+        checkAfter=Date.now()+5000;
+      }
       if(Date.now()-lastHeartbeat>15000){
         await progress();
         lastHeartbeat=Date.now();
       }
-      const page=await read({ticket,allThreads,targets:indexed?undefined:targets,done:[...done]});
+      const page=await read({ticket,allThreads,deep,listOnly,returning,hold,rescan:retriedAt>=0 && listOnly,sample:!deep && listOnly && !sampled,targets:indexed?undefined:targets,done:[...done,...unchanged]});
+      sampled=!!page.selected;
+      maxRows=Math.max(maxRows,page.rows||0);
+      if(listOnly && page.height) {scrollHeight=page.height;viewport=page.viewport||0;}
+      if(listOnly && page.total) expected=Math.max(expected,page.total);
+      if(page.snapshots?.length) {
+        indexed=true;
+        for(const {chatRow} of page.snapshots) absent.delete(chatRow.ref);
+        if(listOnly) for(const {chatRow} of page.snapshots) {
+          if(chatRow.unread) unreadRefs.add(chatRow.ref);
+          else unreadRefs.delete(chatRow.ref);
+        }
+        if(page.seen>seenRows) {lastProgress=Date.now();previous="";}
+        seenRows=Math.max(seenRows,page.seen||0);
+        for(let i=0;i<page.snapshots.length;i+=50) {
+          const receipt=await submit({snapshots:page.snapshots.slice(i,i+50)})
+            .catch(()=>{throw Error("snapshot")});
+          if(deep) for(const ref of receipt?.resume || []) if(!done.has('list:'+ref)) unchanged.add("list:"+ref);
+          if(deep) for(const ref of receipt?.refresh || []) unchanged.delete("list:"+ref);
+        }
+        if(!page.selected && !listOnly && page.position===undefined) continue;
+      }
       indexed=Array.isArray(page.unchanged);
       for(const key of page.unchanged || []) unchanged.add(key);
       const flags=[];
@@ -344,90 +837,388 @@ async function collectMessages(ticket,targets,allThreads=false) {
         unchanged.delete(key);
         flags.push({key,boss:t.boss});
       }
-      if(flags.length) await api("messages_done",{ticket,partial:true,jobs:[],unread:flags});
+      const times=(page.times || []).filter(t=>!timed.has(t.key));
+      for(const t of times) timed.add(t.key);
+      if(flags.length || times.length) await submit({unread:flags,times});
       if(!page.selected) {
         scrolling=true;
+        if(returning && page.top && !page.loading) break;
+        const now=Date.now();
         const cursor=JSON.stringify([page.position,page.height,page.rows,page.tail]);
-        if(cursor!==previous || page.loading) {
-          previous=cursor;
-          stillSince=Date.now();
-        } else if(Date.now()-stillSince>=6000 && page.bottom) {
+        const moved=cursor!==previous;
+        if(moved || page.loading) stillSince=now;
+        const distance=returning ? -page.position : page.position;
+        if(distance>furthest) {
+          furthest=distance;
+          lastProgress=now;
+        }
+        // A slow virtual page can append rows without changing its height. Wait passively.
+        const complete=page.end || (listOnly && expected>0 && seenRows>=expected && page.bottom);
+        const stable=page.bottom && !page.loading && now-stillSince>=10000;
+        if(listOnly && stable && !complete && page.position>1 && probedAt!==seenRows && probes<3) {
+          // Re-enter the bottom threshold once per stalled list size.
+          probedAt=seenRows;
+          probes++;
+          await read({probe:true,ticket,listOnly:true,allThreads});
+          previous="";hold=false;stillSince=lastProgress=now;
+          continue;
+        }
+        // An initial page of mounted rows is not evidence of a complete list.
+        // A second pass from the top lets lazy/virtual lists rebuild their observers.
+        if(listOnly && stable && !complete && absent.size && retriedAt<0 && ready.rescan) {
+          retriedAt=seenRows;
+          probes++;
+          await activateChat();
+          await read({reset:true,ticket,listOnly:true,allThreads});
+          previous="";hold=false;stillSince=lastProgress=now;furthest=-1;
+          continue;
+        }
+        if(!returning && (complete || stable)) {
+          if(listOnly) {
+            if(expected>seenRows && (!ready.backfillUp || !seenRows)) throw Error("short");
+            if(!seenRows && !page.end) throw Error("missing");
+            stop=expected>seenRows ? "short" : complete ? "end" : "stable";
+            if(!seenRows) break;
+            if(!deep && unreadRefs.size===seenRows) {
+              for(const ref of unreadRefs) {done.add("list:"+ref);unread.add("list:"+ref);}
+              if(!page.top) await read({reset:true});
+              break;
+            }
+            await submit({listed:seenRows,stop});
+            returning=!!ready.backfillUp;
+            if(!returning) await read({reset:true});
+            previous="";listOnly=false;stillLoading=0;hold=false;
+            lastProgress=now;furthest=-Infinity;
+            continue;
+          }
           break;
         }
-        if(Date.now()-stillSince>20000 && !page.loading) throw Error("列表未能继续滚动");
-        if(!page.loading) {stillLoading=0;continue;}
-        if(!stillLoading) stillLoading=Date.now();
-        if(Date.now()-stillLoading>30000) throw Error("列表加载超时");
+        // Never suppress every subsequent scroll after one missed movement.
+        hold=!hold && !moved && !page.loading;
+        previous=cursor;
+        if(page.loading) {
+          if(!stillLoading) stillLoading=now;
+          if(now-stillLoading>30000) throw Error("loading");
+        } else {
+          stillLoading=0;
+          if(now-lastProgress>30000) {
+            if(!listOnly || !seenRows || !ready.backfillUp) throw Error("scroll");
+            partialList=true;
+            stop="scroll";
+            await submit({listed:seenRows,stop});
+            listOnly=false;returning=true;hold=false;previous="";
+            lastProgress=now;furthest=-Infinity;
+          }
+        }
         continue;
       }
       scrolling=false;
+      hold=false;
       previous="";
+      lastProgress=Date.now();
+      if(deep) {
+        if(!page.thread || page.thread.unread) throw Error("channel");
+        next=Date.now()+CHAT_INTERVAL_MS;
+        await chrome.storage.session.set({nextChatClick:next});
+        let previous, stable=0, height=0, complete=false, last, discontinuous=false;
+        // Keep each new window before another scroll can evict its bubbles.
+        for(let attempt=0;attempt<120;attempt++) {
+          await sleep(500);
+          if(attempt && attempt%20===0) await progress();
+          const {thread}=await read({thread:page.thread,historyHeight:height});
+          const messages=thread?.chat?.messages;
+          if(!messages?.length || thread.ref!==page.thread.ref || thread.unread) {
+            stable=0;
+            if(attempt>=19) break;
+            continue;
+          }
+          const body=JSON.stringify(messages);
+          if(body!==previous) {
+            const before=last?.chat.messages;
+            if(before && (messages.length<before.length || !before.every((m,i)=>{
+              const current=messages[messages.length-before.length+i];
+              return current.text===m.text && current.sender===m.sender && current.key===m.key;
+            })))
+              discontinuous=true;
+            for(let i=0;i===0 || i+1<messages.length;i+=49)
+              await submit({thread:{...thread,chat:{...thread.chat,messages:messages.slice(i,i+50)}}});
+            previous=body;
+            stable=0;
+          } else stable++;
+          last=thread;
+          if(thread.historyHeight>height) {height=thread.historyHeight;stable=0;}
+          if(thread.chat.first && stable>=2) {complete=!discontinuous;break;}
+          if(stable>=10) break;
+        }
+        const messages=last?.chat.messages || [];
+        const receipt=await submit({audit:{ref:page.thread.ref,complete,length:messages.length,
+          tail:messages.at(-1)?.text,preview:last?.preview}});
+        if(receipt?.verified || retries.has(page.selected)) done.add(page.selected);
+        else retries.add(page.selected);
+        lastHeartbeat=Date.now();
+        continue;
+      }
       if(page.thread) {
-        done.add(page.selected);
         let thread=page.thread;
         if(thread.unread) unread.add(page.selected);
         else {
           next=Date.now()+CHAT_INTERVAL_MS;
           await chrome.storage.session.set({nextChatClick:next});
-          for(let attempt=0;attempt<6;attempt++) {
+          let priorBody;
+          const history=historyProbe();
+          for(let attempt=0;attempt<60;attempt++) {
             await sleep(500);
-            const result=await read({thread:page.thread});
-            if(result.thread) thread=result.thread;
-            if(thread.chat?.messages?.length) break;
+            if(attempt && attempt%20===0) await progress();
+            const result=await read({thread:page.thread,historyHeight:history.height});
+            if(result.thread) {
+              const previous=thread;
+              thread=result.thread;
+              if(!thread.chat?.messages?.length && previous.chat?.messages?.length &&
+                 thread.ref===previous.ref && !thread.unread &&
+                 ["boss","jobKey","title"].every(k=>!thread[k] || !previous[k] || thread[k]===previous[k]))
+                thread={...thread,chat:previous.chat};
+            }
+            const body=JSON.stringify(thread.chat?.messages);
+            if(history.waiting(result.thread?.historyHeight)) continue;
+            if(thread.chat?.messages?.length && body===priorBody && (thread.title || attempt>=5)) break;
+            if(attempt>=15) break;
+            priorBody=body;
           }
         }
-        const messages=thread.chat?.messages || [];
-        for(let i=0;i<Math.max(1,messages.length);i+=50) {
-          await api("messages_done",{ticket,partial:true,jobs:[],thread:{...thread,
-            chat:thread.chat && {...thread.chat,messages:messages.slice(i,i+50)}}});
-        }
+        // An empty sample is still eligible for the normal pass, with a fresh unread check.
+        if(!listOnly || thread.unread || thread.chat?.messages?.length) done.add(page.selected);
+        await saveThread(thread,tab,read);
         lastHeartbeat=Date.now();
         continue;
       }
       const target=targets.find(t=>t.key===page.selected);
       if(!target || done.has(target.key)) throw Error();
-      done.add(target.key);
       unchanged.delete(target.key);
       next=Date.now()+CHAT_INTERVAL_MS;
       await chrome.storage.session.set({nextChatClick:next});
       const choices=page.choices ? targets.filter(t=>page.choices.includes(t.key)) : [target];
-      let job;
-      for(let attempt=0;attempt<16;attempt++) {
+      let job,alternate,priorBody;
+      const history=historyProbe();
+      for(let attempt=0;attempt<60;attempt++) {
         await sleep(500);
-        const opened=await read({target:{...target,choices}});
-        job=opened.jobs.find(j=>choices.some(t=>j.key===t.key && j.boss===t.boss) && j.chat?.messages?.length);
-        if(job) break;
+        if(attempt && attempt%20===0) await progress();
+        const opened=await read({target:{...target,choices},fallback:page.fallback,historyHeight:history.height});
+        if(opened.thread) alternate=opened.thread;
+        const loading=history.waiting(opened.thread?.historyHeight || opened.historyHeight);
+        if(!loading && alternate?.chat?.messages?.length && attempt>=2) break;
+        const candidate=opened.jobs.find(j=>choices.some(t=>j.key===t.key && j.boss===t.boss) && j.chat?.messages?.length);
+        if(candidate) {
+          job=candidate;
+          const body=JSON.stringify(job.chat.messages);
+          if(!allThreads || (!loading && priorBody===body)) break;
+          priorBody=body;
+        }
+        if(!loading && attempt>=15) break;
+      }
+      // Leave an empty first-pass sample eligible for the return pass and its unread check.
+      if(!listOnly || job || alternate?.chat?.messages?.length) done.add(target.key);
+      if(!job && alternate) {
+        await saveThread(alternate,tab,read);
+        lastHeartbeat=Date.now();
+        continue;
       }
       const matched=job || (choices.length===1 && target);
-      if(page.avatar && matched) await api("messages_done",{ticket,partial:true,jobs:[],
+      if(page.avatar && matched) await submit({
         portrait:{key:matched.key,boss:matched.boss,source:page.avatar}});
       if(job) {
         const messages=job.chat.messages;
-        for(let i=0;i<messages.length;i+=50) {
-          await progress([{...job,chat:{...job.chat,messages:messages.slice(i,i+50)}}],page.rows);
+        for(let i=0;i===0 || i+1<messages.length;i+=49) {
+          await progress([{...job,chat:{...job.chat,messages:messages.slice(i,i+50)}}],page.rows,i===0 ? page.fallback?.ref : undefined);
         }
       } else await progress();
       lastHeartbeat=Date.now();
     }
-  } catch {
-    return api("messages_done",{ticket,blocked:true,attempted:done.size-unread.size,unreadCount:unread.size});
+    // The list may expose only the most recent contacts. Resolve missing read
+    // rows through the site's sidebar, requiring the original full reference.
+    if(ready.lookupCapable && allThreads && absent.size) {
+      const groups=new Map();
+      for(const ref of absent) {
+        if(!ref.startsWith("[")) continue;
+        let parts;
+        try {parts=JSON.parse(ref)} catch {continue}
+        if(!Array.isArray(parts) || parts.length!==4 || !parts[0]) continue;
+        const company=parts[1];
+        if(typeof company!=="string" || company.trim().length<2 || company.length>80) continue;
+        if(!groups.has(company)) groups.set(company,new Set());
+        groups.get(company).add(ref);
+      }
+      let searching=false;
+      try {
+        for(const [company,refs] of groups) {
+          await progress();
+          searching=true;
+          if(!(await read({ticket,findMissing:company})).lookup) break;
+          await sleep(1200);
+          let misses=0;
+          while(refs.size && misses<3) {
+            await sleep(Math.max(500,next-Date.now()));
+            const {thread}=await read({ticket,lookupRefs:[...refs]});
+            if(!thread) {misses++;continue;}
+            if(thread.unread || !refs.delete(thread.ref)) break;
+            next=Date.now()+CHAT_INTERVAL_MS;
+            await chrome.storage.session.set({nextChatClick:next});
+            if(deep) await submit({snapshots:[{chatRow:thread}]});
+            let last,previous,height=0,stable=0;
+            for(let i=0;i<40;i++) {
+              await sleep(500);
+              if(i===20) await progress();
+              const result=(await read({thread,historyHeight:height})).thread;
+              if(!result || result.ref!==thread.ref || result.unread || !result.chat?.messages?.length) continue;
+              const body=JSON.stringify(result.chat.messages);
+              if(body===previous && !(result.historyHeight>height)) stable++;
+              else stable=0;
+              height=Math.max(height,result.historyHeight||0);
+              previous=body;last=result;
+              if(stable>=(result.chat.first?2:6)) break;
+            }
+            if(!last) continue;
+            const messages=last.chat.messages;
+            for(let i=0;i===0 || i+1<messages.length;i+=49)
+              await submit({thread:{...last,chat:{...last.chat,messages:messages.slice(i,i+50)}}});
+            if(deep) await submit({audit:{ref:last.ref,length:messages.length,tail:messages.at(-1).text,
+              preview:last.preview,complete:false}});
+            absent.delete(last.ref);
+            done.add("list:"+last.ref);
+            seenRows++;
+          }
+        }
+      } finally {
+        if(searching) await read({ticket,clearLookup:true}).catch(()=>{});
+      }
+    }
+    if(partialList) throw Error("scroll");
+    if(stop==="short" && seenRows<expected) throw Error("short");
+    if(stop==="short") stop="end";
+  } catch(error) {
+    stop=["loading","scroll","missing","short","window","channel","snapshot","blocked"].includes(error.message)?error.message:undefined;
+    if(error.message==="blocked") {
+      await chrome.storage.session.set({contactPaused:true,sitePaused:true});
+      await api("discovery",{enabled:false,blocked:true,reason:"verify"}).catch(()=>{});
+    }
+    return api("messages_done",{ticket,...stats(),seenRows,stop,absent:absent.size,blocked:true,attempted:done.size-unread.size,unreadCount:unread.size});
   }
-  return api("messages_done",{ticket,attempted:done.size-unread.size,unreadCount:unread.size,unchanged:unchanged.size});
+  return api("messages_done",{ticket,...stats(),seenRows,stop,absent:absent.size,attempted:done.size-unread.size,unreadCount:unread.size,unchanged:unchanged.size});
 }
+// The thread is already committed before a separate detail lookup begins.
+async function readPosition(thread,tab,read) {
+  let detail;
+  if(thread.jobKey && /^[\w-]{1,128}$/.test(thread.jobKey)) {
+    detail=await rendered("detail","https://www.zhipin.com/job_detail/"+thread.jobKey+".html");
+    await release("detail");
+  } else {
+    const children=new Set();
+    const created=t=>{if(t.openerTabId===tab.id && t.windowId===tab.windowId) children.add(t.id)};
+    chrome.tabs.onCreated.addListener(created);
+    try {
+      if(!(await read({openPosition:thread})).clicked) return "positionControl";
+      for(let i=0;i<20;i++) {
+        await sleep(500);
+        if(!children.size) continue;
+        if(children.size!==1) return;
+        const [id]=children;
+        const child=await chrome.tabs.get(id).catch(()=>null);
+        if(!child || child.pinned || child.windowId!==tab.windowId || child.openerTabId!==tab.id) return;
+        if(deniedTabs.has(id) || /login|passport|captcha|verify|security/.test(child.url||"")) throw Error("blocked");
+        if(child.pendingUrl || child.status!=="complete") continue;
+        const match=/^https:\/\/www\.zhipin\.com\/job_detail\/([\w-]+)\.html(?:[?#]|$)/.exec(child.url);
+        if(!match) return;
+        const item=await chrome.tabs.sendMessage(id,{renderedDetail:child.url}).catch(()=>null);
+        if(item?.blocked) throw Error("blocked");
+        if(item?.key!==match[1] || !item.title) continue;
+        detail=item;
+        if(!item.description && i<19) continue;
+        const current=await chrome.tabs.get(id);
+        if(children.size!==1 || current.pinned || current.pendingUrl || current.url!==child.url ||
+          current.windowId!==tab.windowId || current.openerTabId!==tab.id) return;
+        if(item.title===thread.title && (!thread.company || item.company===thread.company) &&
+          (!thread.boss || !item.boss || item.boss===thread.boss) && (!item.recruiterName || item.recruiterName===thread.name))
+          await chrome.tabs.remove(id).catch(()=>{});
+        break;
+      }
+    } finally {
+      chrome.tabs.onCreated.removeListener(created);
+    }
+  }
+  if(detail?.blocked) throw Error("blocked");
+  if(!detail?.key || detail.title!==thread.title || thread.jobKey && detail.key!==thread.jobKey ||
+      thread.company && detail.company && thread.company!==detail.company ||
+      thread.boss && detail.boss && thread.boss!==detail.boss ||
+      detail.recruiterName && detail.recruiterName!==thread.name) return;
+  const current=(await read({thread})).thread;
+  if(current?.ref!==thread.ref || current.unread || current.title!==thread.title ||
+    current.jobKey && current.jobKey!==detail.key || current.boss && detail.boss && current.boss!==detail.boss) return;
+  const {key,title,company,boss,recruiterName,description,location,salary,experience}=detail;
+  return {key,title,company,boss,recruiterName,description,location,salary,experience};
+}
+
+// Only the local queue is polled frequently. A site visit requires a separate budget.
+async function scheduledContactCheck(active) {
+  if(checkingContacts || busy || reloading) return;
+  const storage=chrome.storage.session;
+  const {lastContact=0,contactPaused,managedTabs}=await storage.get(["lastContact","contactPaused","managedTabs"]);
+  if(contactPaused || !managedTabs || (!active && !managedTabs.contacts)) return;
+  const now=Date.now();
+  if(now-lastContact<(active ? 90000 : 900000)) return;
+  await storage.set({lastContact:now});
+  await checkContacts(true);
+}
+async function scheduledRecommendations(active,executing) {
+  const {recommendAfter=0}=await store.get("recommendAfter");
+  const now=Date.now();
+  if(now<recommendAfter || executing || reloading || busy || checkingContacts) return;
+  if((await chrome.storage.session.get("contactPaused")).contactPaused) return;
+  if(!active && await api("discovery",{enabled:true})!==true) return;
+  await store.set({recommendAfter:now+3*60*60*1000});
+  if(!active) reportEvent("scheduled");
+}
+// A manual discovery shares the same 15-second server budget during long batches.
+async function scanRecommendations() {
+  if(await api("scan")!==true) return false;
+  const result=await rendered("list",listUrl);
+  if(result.blocked) {
+    if(await halt("list",result.diagnostic)) throw Error("blocked");
+  } else reportEvent("scan");
+  return true;
+}
+let connectionDelay=5000;
 async function listenDetails() {
   if (listening || reloading) return;
   listening = true;
   try {
     if (!(await store.get("token")).token) return;
+    let claimAfter=0;
     while (!reloading) {
       const {detailAfter = 0} = await store.get("detailAfter");
       if (detailAfter > Date.now()) {
-        await sleep(Math.min(1000,detailAfter-Date.now()));
+        await sleep(Math.min(15000,detailAfter-Date.now()));
         continue;
       }
-      const active = await api("discovery",{once:true,messages:true,batchChats:true,safeUnread:true,allThreads:true});
+      const {contactPaused,contactsReady,sitePaused}=await chrome.storage.session.get(["contactPaused","contactsReady","sitePaused"]);
+      if(sitePaused) {
+        // Remain reachable for local reloads. Only a successful manual check resumes site work.
+        const signal=await api("detail_wait");
+        if(signal==="reload") await checkReload();
+        if(signal===true) await sleep(1000);
+        continue;
+      }
+      const command=await api("discovery",{once:true,messages:true,batchChats:true,safeUnread:true,
+        allThreads:true,deepCapable:true,bootstrap:true,paused:!!contactPaused,contactsReady});
+      connectionDelay=5000;
+      if(command?.startupContacts) {
+        reportEvent("startup");
+        const ok=await inWorkspace(()=>checkContacts(false,true));
+        if(ok) await chrome.storage.session.set({contactsReady:command.startupContacts});
+        continue;
+      }
+      const active=command?.startupDeferred ? command.active : command;
       if(active?.messageTicket) {
-        await inWorkspace(()=>collectMessages(active.messageTicket,active.targets,active.allThreads));
+        reportEvent("chat");
+        await inWorkspace(()=>collectMessages(active.messageTicket,active.targets,active.allThreads,active.deep===true ? undefined : detailDuringChat,active.deep===true));
         continue;
       }
       if (active?.waiting) {
@@ -435,83 +1226,79 @@ async function listenDetails() {
         continue;
       }
       if (active?.ticket) {
-        const result = await rendered("lookup",lookupUrl(active));
-        if (result.blocked) await halt("lookup");
+        await release("list");
+        const result = await inWorkspace(()=>rendered("lookup",lookupUrl(active)));
+        if (result.blocked) await halt("lookup",result.diagnostic);
         else await release("lookup");
+        reportEvent(result.blocked?"lookupFailed":"lookup");
         await api("discover_done",{
           ticket:active.ticket, jobs:result.jobs, error:result.diagnostic?.reason
         });
         continue;
       }
       if (!active) await release("list");
+      if(Date.now()>=claimAfter) {
+        await poll();
+        claimAfter=Date.now()+5000;
+      }
+      if(active && await inWorkspace(()=>scanRecommendations())) continue;
       const task = await api("detail", {manualOnly:true, receipts:true});
-      const url = task?.url || task;
-      if (!url) {
+      if (!task) {
         await release("detail");
+        const {deliveryActiveUntil=0}=await store.get("deliveryActiveUntil");
+        const executing=deliveryActiveUntil>Date.now();
+        if(!command?.startupDeferred) await inWorkspace(()=>scheduledContactCheck(executing));
+        await scheduledRecommendations(active,executing);
         if (active) {
-          if (await api("scan") === true) {
-            const result = await rendered("list",listUrl);
-            if (result.blocked) await halt("list");
-          }
-          await sleep(1000);
+          await sleep(5000);
+        } else if(executing) {
+          await sleep(5000);
         } else {
           const signal = await api("detail_wait");
           if (signal === "reload") await checkReload();
-          else if (signal === true) poll();
+          else if (signal === true) claimAfter=0;
         }
         continue;
       }
-      const now = Date.now();
-      await store.set({detailAfter:now+5000});
-      const response = await rendered("detail", url);
-      const {diagnostic = {reason:"unknown"}, ...item} = response || {};
-      const valid = item.title && url.endsWith("/" + item.key + ".html");
-      let failure = "";
-      try {
-        if (item.blocked) {
-          await halt("detail");
-        } else if (item.unavailable) {
-          await store.set({status:"岗位不可访问，已跳过"});
-        } else if (valid) {
-          failure = "岗位同步失败";
-          await api("jobs",[item]);
-        } else {
-          await store.set({status:"未读取到岗位详情"});
-        }
-        if (task.ticket) {
-          failure = "回执失败";
-          await api("detail_done", {
-            ticket:task.ticket,unavailable:!!item.unavailable,result:item.blocked ? "blocked" : valid ? "read" : "empty",
-            reason:diagnostic.reason,http:diagnostic.http
-          });
-        }
-        failure = "";
-      } finally {
-        await logDetail(now, !!task.ticket, diagnostic, valid && item, failure).catch(()=>{});
-        if (!task.ticket || failure) await release("detail");
-        else if (!item.blocked) await sleep(1500);
-      }
+      await inWorkspace(()=>processDetail(task));
     }
   } catch (error) {
     await store.set({status:"补采连接中断，请检查 App 和扩展版本"});
-    await sleep(5000);
+    connectionDelay=Math.min(connectionDelay*2,60000);
   } finally {
     await release("detail");
     await release("list");
     listening = false;
-    if (!reloading && (await store.get("token")).token) setTimeout(listenDetails,5000);
+    if (!reloading && (await store.get("token")).token) setTimeout(listenDetails,connectionDelay);
   }
 }
-autoPair().finally(listenDetails);
+initialReload.then(()=>{
+  if (!reloading) autoPair().finally(listenDetails);
+});
 async function poll() {
   if (busy || reloading) return;
+  let claimed=false;
   busy = true;
   try {
     if (!(await store.get("token")).token) return;
     await inWorkspace(async()=>{
+    // Check the existing delivery page before claiming another authorized job.
+    const {managedTabs={},sitePaused}=await chrome.storage.session.get(["managedTabs","sitePaused"]);
+    if(sitePaused) return;
+    const saved=managedTabs.delivery;
+    if(saved) {
+      const current=await chrome.tabs.get(saved.id).catch(()=>null);
+      if(current && current.windowId===saved.windowId && !current.pinned) {
+        if(deniedTabs.has(current.id) || /login|passport|captcha|verify|security/.test(current.url || ""))
+          throw Error("投递暂停，请检查专窗登录或验证状态");
+        if(belongs(current,saved)) await checkTabReady(current);
+      }
+    }
     const job = await api("claim_v3");
     if (!job) return;
-    await store.set({ running: true, status: job.title });
+    claimed=true;
+    reportEvent("claim");
+    await store.set({deliveryActiveUntil:Date.now()+120000,running:true,status:job.title});
     let result;
     try {
       const tab = await workspaceTab(job.url);
@@ -519,6 +1306,9 @@ async function poll() {
         await sleep(500);
         if ((await chrome.tabs.get(tab.id)).status === "complete") break;
       }
+      const current=await chrome.tabs.get(tab.id);
+      if(deniedTabs.has(tab.id) || !belongs(current,{...tab,url:job.url}) || current.status!=="complete" || current.pendingUrl)
+        throw Error("投递标签页已变化");
       const [frame] = await chrome.scripting.executeScript({
         target: { tabId: tab.id },
         func: deliver,
@@ -531,13 +1321,14 @@ async function poll() {
       detail: "页面跳转或执行中断，请检查聊天记录",
     };
     await api("result", { id: job.id, ...result });
+    if(result.quota) await chrome.storage.session.set({contactPaused:true});
     await store.set({ status: result.detail });
     });
   } catch (e) {
     await store.set({ status: String(e) + "，请检查队列" });
   } finally {
     busy = false;
-    await store.set({ running: false });
+    if(claimed) await store.set({running:false});
   }
 }
 async function deliver(job) {

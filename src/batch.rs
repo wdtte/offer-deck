@@ -5,9 +5,34 @@ fn today(db: &Connection) -> rusqlite::Result<String> {
     db.query_row("SELECT date('now','+8 hours')", [], |r| r.get(0))
 }
 
+pub fn record_usage(db: &Connection, p: &V) -> ResultV {
+    let used = p["used"].as_i64().filter(|n| (0..=150).contains(n)).ok_or("沟通记录数量无效")?;
+    let at = p["at"].as_i64().ok_or("缺少沟通记录核对时间")?;
+    let tx = db.unchecked_transaction()?;
+    let changed = tx.execute(
+        "INSERT INTO greeting_usage(day,used,observed_ms)
+         SELECT ?1,?2,?3 WHERE ?1=date('now','+8 hours') AND ?1=date(?3/1000,'unixepoch','+8 hours')
+            AND ?3 BETWEEN unixepoch('subsec')*1000-900000 AND unixepoch('subsec')*1000+5000
+         ON CONFLICT(day) DO UPDATE SET used=excluded.used,observed_ms=excluded.observed_ms
+         WHERE excluded.observed_ms>observed_ms AND excluded.used>=used",
+        params![p["day"].as_str(),used,at])?;
+    if changed == 1 {
+        connector::event(&tx,"extension","沟通记录","额度核对",false,
+            &format!("今日已打招呼 {used} 次"))?;
+    }
+    tx.commit()?;
+    Ok(json!(changed == 1))
+}
+
+fn quota(db: &Connection, day: &str) -> rusqlite::Result<Option<(i64,i64,String)>> {
+    db.query_row("SELECT used,committed,strftime('%H:%M',observed_ms/1000,'unixepoch','+8 hours')
+        FROM greeting_budget WHERE day=?", [day],
+        |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()
+}
+
 fn used(db: &Connection, day: &str) -> rusqlite::Result<i64> {
     db.query_row(
-        "SELECT count(*) FROM batch_tasks b JOIN delivery_queue q ON q.id=b.task
+        "SELECT count(DISTINCT q.job_id) FROM batch_tasks b JOIN delivery_queue q ON q.id=b.task
         WHERE b.day=? AND (attempted OR q.state='queued')",
         [day],
         |r| r.get(0),
@@ -50,11 +75,24 @@ fn preview(db: &Connection, day: &str) -> ResultV {
     } else {
         Default::default()
     };
-    let occupied = used(db, day)?;
-    if occupied + items.len() as i64 > 150 {
+    let snapshot = quota(db,day)?;
+    let occupied = match &snapshot {
+        Some((_,committed,_)) => committed + db.query_row(
+            "SELECT count(*) FROM delivery_queue q JOIN batch_tasks b ON b.task=q.id
+             WHERE b.day=? AND q.state='queued'",[day],|r|r.get::<_,i64>(0))?,
+        None => used(db,day)?,
+    };
+    let overlap: i64 = db.query_row(
+        "SELECT count(DISTINCT q.job_id) FROM batch_tasks b JOIN delivery_queue q ON q.id=b.task
+         WHERE b.day=? AND (b.attempted OR q.state='queued')
+           AND q.job_id IN (SELECT value->>'id' FROM json_each(?))",
+        params![day, rows.to_string()], |r| r.get(0),
+    )?;
+    if occupied + items.len() as i64 - (if snapshot.is_some() {0} else {overlap}) > 150 {
         return Err("今日剩余预算不足，请重新排期".into());
     }
-    Ok(json!({"day":day,"rows":rows,"image":image,"filename":filename,"used":occupied}))
+    Ok(json!({"day":day,"rows":rows,"image":image,"filename":filename,"used":occupied,
+        "greetingUsed":snapshot.as_ref().map(|s|s.0),"greetingRemaining":snapshot.map(|s|150-s.0)}))
 }
 
 fn return_item(tx: &Connection, p: &V, bulk: bool) -> ResultV {
@@ -165,29 +203,39 @@ pub fn run(db: &Connection, op: &str, p: &V) -> ResultV {
     let day = today(&tx)?;
     tx.execute("UPDATE delivery_queue SET state='cancelled',authorized_until=0
         WHERE state='queued' AND id IN (SELECT task FROM batch_tasks WHERE day!=? OR expires<=unixepoch())",[&day])?;
-    tx.execute(
+    let timed_out = tx.execute(
         "UPDATE delivery_queue SET state='review',result_detail='扩展回执超时，请人工核实'
         WHERE state='sending' AND claimed_at<datetime('now','-3 minutes')",
         [],
     )?;
+    if timed_out > 0 {
+        crate::conversations::reconcile(&tx, None)?;
+    }
     tx.execute("INSERT OR IGNORE INTO delivery_days(day) VALUES(?)", [&day])?;
     let (paused, exhausted, reason): (bool, bool, String) = tx.query_row(
         "SELECT paused,exhausted,reason FROM delivery_days WHERE day=?",
         [&day],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
+    let snapshot = quota(&tx,&day)?;
+    let greeting_used = snapshot.as_ref().map(|s|s.0);
+    let exhausted = exhausted || snapshot.as_ref().is_some_and(|s|s.1>=150);
     let value = match op {
         "delivery_progress" => {
-            let (scheduled,completed):(i64,i64)=tx.query_row("SELECT count(*),count(*) FILTER(WHERE status='done') FROM apply_plan_items WHERE scheduled_date=? AND status!='removed'",[&day],|r|Ok((r.get(0)?,r.get(1)?)))?;
+            let (scheduled,completed):(i64,i64)=tx.query_row("SELECT count(*),count(DISTINCT job_id) FILTER(WHERE status='done') FROM apply_plan_items WHERE scheduled_date=? AND status!='removed'",[&day],|r|Ok((r.get(0)?,r.get(1)?)))?;
             let issues=inbox::records(tx.prepare("SELECT json_object('id',job_id,'status',coalesce(o.outcome,state),'reason',result_detail,'stages',stages)
            FROM delivery_queue q LEFT JOIN batch_tasks b ON b.task=q.id LEFT JOIN delivery_outcomes o ON o.task=q.id
            WHERE state='review' OR (day=? AND o.outcome='failed' AND q.id NOT IN (SELECT task FROM delivery_resets)) ORDER BY q.id DESC LIMIT 150")?,[&day])?;
             let ready:i64=tx.query_row("SELECT count(*) FROM batch_tasks JOIN delivery_queue ON task=id WHERE day=? AND state='queued'",[&day],|r|r.get(0))?;
-            // Count attempts outside the current schedule without counting queued plan items twice.
-            let extra:i64=tx.query_row("SELECT count(*) FROM batch_tasks b JOIN delivery_queue q ON q.id=b.task
-              WHERE b.day=?1 AND (b.attempted OR q.state='queued') AND NOT EXISTS(
-                SELECT 1 FROM apply_plan_items i WHERE i.id=q.item_id AND i.scheduled_date=?1 AND i.status!='removed'
-              )",[&day],|r|r.get(0))?;
+            let occupied:i64=tx.query_row("SELECT count(*) FROM (
+              SELECT job_id FROM apply_plan_items WHERE scheduled_date=?1 AND status!='removed'
+              UNION SELECT q.job_id FROM batch_tasks b JOIN delivery_queue q ON q.id=b.task
+              WHERE b.day=?1 AND (b.attempted OR q.state='queued')
+            )",[&day],|r|r.get(0))?;
+            let occupied = if let Some((_,committed,_))=&snapshot {
+                tx.query_row("SELECT coalesce((SELECT total FROM plan_budget WHERE day=?),?)",
+                    params![day,committed],|r|r.get(0))?
+            } else { occupied };
             let undo = tx.query_row(
                 "SELECT token,json_array_length(before_json) FROM plan_return_undo",
                 [], |r| Ok(json!({"token":r.get::<_,String>(0)?,"count":r.get::<_,i64>(1)?}))
@@ -206,7 +254,9 @@ pub fn run(db: &Connection, op: &str, p: &V) -> ResultV {
                         count(*) FILTER(WHERE attempted=1),
                         count(DISTINCT job_id) FILTER(WHERE attempted=1) FROM tasks",
                 [&day], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?;
-            json!({"day":day,"undo":undo,"paused":paused,"exhausted":exhausted,"reason":reason,"used":used(&tx,&day)?,"occupied":scheduled+extra,"limit":150,"scheduled":scheduled,"completed":completed,"ready":ready,"issues":issues,
+            json!({"day":day,"undo":undo,"paused":paused,"exhausted":exhausted,"reason":reason,"used":match greeting_used {Some(n)=>n,None=>used(&tx,&day)?},
+                "greetingUsed":greeting_used,"greetingRemaining":greeting_used.map(|n|if exhausted {0} else {150-n}),
+                "greetingAt":snapshot.as_ref().map(|s|&s.2),"occupied":occupied,"limit":150,"scheduled":scheduled,"completed":completed,"ready":ready,"issues":issues,
                 "plannedJobs":planned,"failedJobs":failed,"reviewJobs":reviews,"attempts":attempts,"claimedJobs":claimed})
         }
         "batch_reset_failed" => {
@@ -368,6 +418,31 @@ mod tests {
         (dir, app, db, day)
     }
     #[test]
+    fn contact_confirms_review_in_either_order() {
+        let (_dir, app, _db, _) = fixture();
+        let call = |op, p| crate::run(&app, op, p).unwrap();
+        let expected = call("batch_preview", V::Null);
+        call("batch_authorize", json!({"confirmed":true,"expected":expected}));
+        for early in [true, false] {
+            let task = call("claim_v3", V::Null);
+            let signal = json!([{"key":task["boss"],"contacted":true}]);
+            if early {
+                call("jobs", signal.clone());
+            }
+            call("result", json!({"id":task["id"],"state":"review"}));
+            if !early {
+                assert_eq!(call("delivery_progress", V::Null)["reviewJobs"], 1);
+            }
+            call("jobs", signal);
+            assert_eq!(call("delivery_progress", V::Null)["reviewJobs"], 0);
+        }
+        let rows = call("plan_rows", V::Null);
+        assert_eq!(rows.as_array().unwrap().len(), 2);
+        assert!(rows.as_array().unwrap().iter().all(|r| r["status"] == "sent"));
+        assert!(call("claim_v3", V::Null).is_null());
+    }
+
+    #[test]
     fn precheck_skip_allows_next_claim_without_contact() {
         let (_dir, app, db, _day) = fixture();
         let call = |op, p| crate::run(&app, op, p).unwrap();
@@ -426,6 +501,14 @@ mod tests {
         assert_eq!(p["claimedJobs"],2);
         assert_eq!(p["attempts"],2);
         assert_eq!(p["ready"],0);
+        assert_eq!(p["occupied"],2);
+        assert!(rows.as_array().unwrap().iter().all(|r|r["executedAt"].is_string()));
+        let retry = call("batch_preview",V::Null);
+        call("batch_authorize",json!({"expected":retry,"confirmed":true}));
+        let after=call("delivery_progress",V::Null);
+        assert_eq!(after["used"],2);
+        assert_eq!(after["occupied"],2);
+        assert_eq!(after["ready"],2);
     }
 
     #[test]
@@ -830,6 +913,33 @@ mod tests {
         assert_eq!(detail()["status"], "contacted");
         assert!(detail()["resumeSeen"].is_null());
         assert!(crate::run(&app, "claim_v3", V::Null).unwrap().is_null());
+    }
+
+    #[test]
+    fn greeting_quota_tracks_external_usage_and_reserves_until_next_check() {
+        let (_dir, app, db, day) = fixture();
+        let call = |op,p| crate::run(&app,op,p).unwrap();
+        let at:i64 = db.query_row("SELECT cast(unixepoch('subsec')*1000 AS INTEGER)",[],|r|r.get(0)).unwrap();
+        let report = |used,at| call("greeting_usage",json!({"used":used,"at":at,"day":day}));
+        assert!(call("delivery_progress",V::Null)["greetingUsed"].is_null());
+        assert_eq!(report(148,at),true);
+        assert_eq!(report(120,at+1),false);
+        assert_eq!(report(149,at-1),false);
+        assert_eq!(call("greeting_usage",json!({"day":"2000-01-01","at":at,"used":150})),false);
+        let progress=call("delivery_progress",V::Null);
+        assert_eq!(progress["occupied"],150);
+        assert_eq!(progress["greetingRemaining"],2);
+        db.execute("INSERT INTO jobs(job_key,title,url,company) VALUES('extra','模拟','','mock')",[]).unwrap();
+        assert!(db.execute("INSERT INTO apply_plan_items(plan_id,job_id,scheduled_date,priority) VALUES('a',3,?,3)",[&day]).is_err());
+        let batch=call("batch_preview",V::Null);
+        call("batch_authorize",json!({"confirmed":true,"expected":batch}));
+        assert_eq!(report(149,at+2),true);
+        let task=call("claim_v3",V::Null);
+        assert!(task["id"].is_number());
+        assert_eq!(call("claim_v3",V::Null),V::Null);
+        assert_eq!(call("delivery_progress",V::Null)["greetingUsed"],149);
+        assert_eq!(report(150,at+3),true);
+        assert_eq!(call("delivery_progress",V::Null)["exhausted"],true);
     }
 
     #[test]

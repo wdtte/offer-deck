@@ -23,6 +23,7 @@ import { Separator } from "@/components/ui/separator";
 import { Badge } from "@/components/ui/badge";
 import { Spinner } from "@/components/ui/spinner";
 import { call, openJob, refreshJobs } from "./desktop";
+import { detailCollector } from "./detail-collection";
 import { phase } from "./agent-actions";
 
 export const salary = (s: string) => (s && !/[\ue000-\uf8ff]/.test(s) ? s : "待补全");
@@ -111,39 +112,21 @@ function JobDescription({ description }: { description: string }) {
     </div>
   );
 }
-async function collect(id: number, stop = () => false) {
-  const p = { id, ticket: crypto.randomUUID() };
-  await call("prioritize_detail", p);
-  const end = Date.now() + 22000;
-  while (!stop() && Date.now() < end) {
-    await new Promise((resolve) => setTimeout(resolve, 500));
-    const result = await call("detail_status", p);
-    if (result === "blocked") throw Error("补采已暂停，请查看扩展日志");
-    if (result) return result;
-  }
-  await call("detail_cancel", p);
-  if (!stop()) throw Error("未收到补采回执，请检查扩展配对和登录状态");
-}
-const pendingActivity = new Map<number, Promise<{ detail: Detail; updated: boolean; contactChanged: boolean }>>();
+const collect = detailCollector(call);
+const errorMessage = (error: unknown) => error instanceof Error ? error.message : String(error);
 
-export function refreshRecruiterActivity(id: number) {
-  const pending = pendingActivity.get(id);
-  if (pending) return pending;
-  const request = (async () => {
-    const previous: Detail = await call("job_detail", { id });
-    const observed = previous.observedAt;
-    const result = await collect(id);
-    const detail: Detail = await call("job_detail", { id });
-    refreshJobs();
-    const { recruiterName, recruiterRole, activityLabel, observedAt, contacted, status } = detail;
-    window.dispatchEvent(new CustomEvent("job-refreshed", {
-      detail: { id, recruiterName, recruiterRole, activityLabel, observedAt, contacted, status },
-    }));
-    const updated = result === "read" && !!detail.observedAt && detail.observedAt !== observed;
-    return { detail, updated, contactChanged: detail.contacted !== previous.contacted || !!detail.exchanged !== !!previous.exchanged };
-  })().finally(() => pendingActivity.delete(id));
-  pendingActivity.set(id, request);
-  return request;
+export async function refreshRecruiterActivity(id: number, progress?: (message: string) => void) {
+  const previous: Detail = await call("job_detail", { id });
+  const observed = previous.observedAt;
+  const result = await collect(id, progress);
+  const detail: Detail = await call("job_detail", { id });
+  refreshJobs();
+  const { recruiterName, recruiterRole, activityLabel, observedAt, contacted, status } = detail;
+  window.dispatchEvent(new CustomEvent("job-refreshed", {
+    detail: { id, recruiterName, recruiterRole, activityLabel, observedAt, contacted, status },
+  }));
+  const updated = result === "read" && !!detail.observedAt && detail.observedAt !== observed;
+  return { detail, result, updated, contactChanged: detail.contacted !== previous.contacted || !!detail.exchanged !== !!previous.exchanged };
 }
 
 export function Batch({ query, count }: { query: object; count: number }) {
@@ -165,14 +148,17 @@ export function Batch({ query, count }: { query: object; count: number }) {
       for (const id of ids) {
         if (stop.current) break;
         const row = await call("job_detail", { id });
-        set([done + 1 + " / " + ids.length, row.company, row.title].join(" · "));
-        if (missing(row)) await collect(id, () => stop.current);
+        if (stop.current) break;
+        const job = [done + 1 + " / " + ids.length, row.company, row.title].join(" · ");
+        set(job);
+        if (missing(row)) await collect(id, phase => set(job + " · " + phase), () => stop.current);
+        if (stop.current) break;
         update((++done / ids.length) * 100);
         refreshJobs();
       }
       set(stop.current ? "已停止" : "本轮补采结束");
     } catch (e) {
-      set(String(e));
+      set(errorMessage(e));
     } finally {
       start(false);
     }
@@ -216,16 +202,18 @@ export function JobDrawer({ id, showApplication, close }: JobDrawerProps) {
     if (!loaded) return;
     let live = true;
     setRefreshing(true);
-    setActivityStatus("正在刷新活跃度和沟通状态");
-    refreshRecruiterActivity(id).then(({ detail, updated, contactChanged }) => {
+    setActivityStatus("等待扩展处理");
+    refreshRecruiterActivity(id, phase => {
+      if (live) setActivityStatus(phase);
+    }).then(({ detail, result, updated, contactChanged }) => {
       if (!live) return;
       set(detail);
-      setActivityStatus([
+      setActivityStatus(result === "unavailable" ? "岗位不可访问" : result === "empty" ? "未读取到岗位详情" : [
         updated ? "活跃度已更新" : "本次未获取到新的活跃度",
         contactChanged ? "沟通状态已更新" : "沟通记录无变化",
       ].filter(Boolean).join(" · "));
     }).catch((error) => {
-      if (live) setActivityStatus("刷新失败，" + String(error));
+      if (live) setActivityStatus("刷新失败，" + errorMessage(error));
     }).finally(() => {
       if (live) setRefreshing(false);
     });
@@ -259,12 +247,6 @@ export function JobDrawer({ id, showApplication, close }: JobDrawerProps) {
     lock(true);
     warn("");
     try {
-      if (op === "collect") {
-        await collect(id);
-        set(await call("job_detail", { id }));
-        refreshJobs();
-        return;
-      }
       await call(op, { id });
       refreshJobs();
       close();
@@ -325,7 +307,7 @@ export function JobDrawer({ id, showApplication, close }: JobDrawerProps) {
                     variant="outline"
                     size="sm"
                     disabled={busy || refreshing}
-                    onClick={() => action("collect")}
+                    onClick={() => retry(n => n + 1)}
                   >
                     补采
                   </Button>

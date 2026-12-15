@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { ThemeProvider, useTheme } from "next-themes";
 import { BriefcaseBusiness, CalendarDays, MessagesSquare, FileUser, MessageCircle, Plug, Sun, Moon } from "lucide-react";
@@ -82,6 +82,7 @@ function App() {
   }, []);
 
   const [tab, go] = useState("chat");
+  const assistant = useRef<{ openSession: (id: string) => void }>(null);
   const [discover, toggle] = useState(false);
   const [job, inspect] = useState<number | null>(null);
   const { resolvedTheme, setTheme } = useTheme();
@@ -144,6 +145,8 @@ function App() {
         </nav>
         <TabsContent forceMount value="chat" className="flex min-w-0 data-[state=inactive]:hidden">
           <Assistant
+            ref={assistant}
+            onSessionOpen={() => go("chat")}
             open={tab === "chat"}
             inspect={inspect}
             outbox={() => go("plans")}
@@ -159,7 +162,7 @@ function App() {
           />
         </TabsContent>
         <TabsContent value="plans" className="min-h-0 min-w-0 overflow-hidden">
-          <Plans inspect={inspect} />
+          <Plans inspect={inspect} openSession={id => assistant.current?.openSession(id)} />
         </TabsContent>
         <TabsContent value="conversations" className="min-h-0 min-w-0 overflow-hidden">
           <Conversations inspect={inspect} />

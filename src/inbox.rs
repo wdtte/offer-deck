@@ -14,10 +14,10 @@ pub fn version(app: &App) -> ResultV {
 
 pub(super) const BASE:&str="WITH base AS NOT MATERIALIZED (
  SELECT i.*, i.status AS state,
- r.display_name,r.role,r.observed_at,coalesce(r.activity_label,'未知') activity_label,
+ r.display_name,r.role,r.observed_at,r.observed_activity,coalesce(r.activity_label,'未知') activity_label,
  CASE r.activity_label WHEN '在线' THEN 0 WHEN '刚刚活跃' THEN 0
  WHEN '1小时内活跃' THEN 1 WHEN '24小时内活跃' THEN 1 WHEN '今日活跃' THEN 1 WHEN '3日内活跃' THEN 2
- WHEN '7日内活跃' THEN 3 WHEN '超过7天未活跃' THEN 6 WHEN '已过期' THEN 5 ELSE 4 END activity_rank,
+ WHEN '7日内活跃' THEN 3 WHEN '超过7天未活跃' THEN 6 ELSE 4 END activity_rank,
  coalesce(nullif(trim(location),''),'待补全') city,
  coalesce(nullif(trim(experience),''),'待补全') exp,
  coalesce(trim(description),'')<>'' has_jd,
@@ -156,11 +156,11 @@ pub fn query(db: &Connection, op: &str, p: &V) -> ResultV {
             .collect::<rusqlite::Result<Vec<_>>>()?);
     }
     let jobs=records(tx.prepare(&format!("{prefix} SELECT json_object('id',id,'title',title,'company',company,'url',url,
-      'location',location,'experience',experience,'salary',salary,'activityLabel',activity_label,'recruiterName',display_name,'recruiterRole',role,'status',state,'observedAt',observed_at,'date',collected_at,'unavailable',unavailable,
+      'location',location,'experience',experience,'salary',salary,'activityLabel',activity_label,'recruiterName',display_name,'recruiterRole',role,'status',state,'observedActivity',observed_activity,'observedAt',observed_at,'date',collected_at,'unavailable',unavailable,
       'progress',progress,'logo',(SELECT id FROM company_logos WHERE company=hits.company),
       'authorized',status='queued' AND authorized_until>unixepoch())
       FROM hits ORDER BY CASE WHEN ?8 THEN activity_rank END,
-      CASE WHEN ?8 THEN observed_at/60 END DESC,CASE WHEN ?8 THEN substr(collected_at,1,16) END DESC,id DESC LIMIT ?9 OFFSET ?10"))?,
+      CASE WHEN ?8 AND activity_rank!=4 THEN observed_at/60 END DESC,CASE WHEN ?8 THEN substr(collected_at,1,16) END DESC,id DESC LIMIT ?9 OFFSET ?10"))?,
       params![args[0],args[1],args[2],args[3],args[4],args[5],args[6],p["activeFirst"]==true,size,(page-1)*size])?;
     Ok(
         json!({"jobs":jobs,"page":page,"size":size,"count":n,"counts":counts,"total":total,"jd":jd,

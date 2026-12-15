@@ -14,17 +14,22 @@ export type Recruiter = {
   recruiterName?: string;
   recruiterRole?: string;
   activityLabel?: string;
+  observedActivity?: string;
   observedAt?: number;
 };
 
+export function activityText(row: Recruiter) {
+  if (row.activityLabel === "未知" && row.observedActivity) return "上次采集时：" + row.observedActivity;
+  return row.activityLabel || "未知";
+}
+
 export function recruiter(row: Recruiter) {
-  return [row.recruiterName, row.recruiterRole, row.activityLabel || "活跃度未知"]
+  return [row.recruiterName, row.recruiterRole, activityText(row)]
     .filter(Boolean).join(" · ");
 }
 
 export function activityWarning(row: Recruiter) {
   if (row.activityLabel === "超过7天未活跃") return "招聘者已超过 7 天未活跃，建议优先投递其他匹配岗位。";
-  if (row.activityLabel === "已过期") return "招聘者活跃度已过期，建议先补采再投递。";
   if (!row.activityLabel || row.activityLabel === "未知") return "招聘者活跃度未知，请核对后再投递。";
   if (row.activityLabel === "7日内活跃") return "招聘者仅显示 7 日内活跃，请核对后再投递。";
 }
