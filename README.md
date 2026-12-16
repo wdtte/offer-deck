@@ -8,6 +8,8 @@
 
 已选定[独立 Chrome 与 CDP 采集方案](docs/browser-collection.md)，首期验证推荐岗位的只读采集。当前桌面版本仍使用 Chrome 扩展。
 
+[BOSS 只读 MCP 服务](docs/mcp-boss.md)可由 coding agent 通过 stdio 启动。显式调用 `collect_boss` 才打开专属 Chrome，采集推荐页并保存到独立岗位库。
+
 运行 `npm run mcp:preview` 可打开[合成岗位 MCP 工作台](docs/mcp-sandbox.md)，在「全部岗位」手动启动异步 CDP 采集。候选会话和执行任务各有独立链接，支持 Agent 从库中筛选并提交分析。原型使用独立数据库，不联系真实招聘者。
 
 单账号 macOS 开发版。Rust + Tauri 2 + SQLite，界面使用内置 HTML/CSS/JS。Chrome 扩展采用 Manifest V3。为继续读取已有数据库和扩展配对信息，内部应用标识仍保留为 `local.jobdesk.app`。
