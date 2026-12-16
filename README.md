@@ -6,6 +6,8 @@
 
 开发前请阅读[技术路线](docs/architecture.md)和 [Agent 协作指南](AGENTS.md)。
 
+关于采集稳定性和断点恢复，见[独立 Chrome 与 CDP 采集提案](docs/browser-collection.md)。当前版本仍使用 Chrome 扩展。
+
 单账号 macOS 开发版。Rust + Tauri 2 + SQLite，界面使用内置 HTML/CSS/JS。Chrome 扩展采用 Manifest V3。为继续读取已有数据库和扩展配对信息，内部应用标识仍保留为 `local.jobdesk.app`。
 
 1. 首次构建前运行 `npm ci`。在项目目录运行 `make app` 生成适用于本机架构的 Release 版 `Applyst.app`，或运行 `make run` 打包并启动。应用使用本机临时签名。旧版 Offer Deck 和 Applyst 共用 17639 端口，请先用 ⌘Q 退出旧版。关闭窗口后应用可能仍在运行。
