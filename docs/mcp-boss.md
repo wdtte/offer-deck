@@ -34,4 +34,10 @@ args = ["/absolute/path/to/job-hunting-assistant/scripts/mcp/boss-server.mjs"]
 
 应用数据放在 `~/Library/Application Support/local.jobdesk.app/mcp-boss/`。chrome 子目录保存浏览器会话，jobs.db 存放岗位、任务、任务内岗位编号和逐屏计数。数据库不保存原始响应、请求头、带查询参数的链接或聊天记录。按岗位 ID 合并，已沟通标记保留。服务意外退出后，下一次状态查询或启动会核对遗留任务。重启任务从列表开头重新比对。
 
+## 按需复用桌面图片
+
+采集和入库时保留能核实的 companyId 和 recruiterId，以及图片来源的 SHA-256 摘要。普通查询只返回可用的 ID。向 `get_jobs` 传 `{"ids":["岗位编号"],"includeImages":true}`，可在单个岗位的 images.logo 和 images.avatar 中取得图片数据 URL。旧记录缺少身份信息时，重新采集才能补齐。
+
+仅在请求图片时以只读方式查询桌面 `local.jobdesk.app/applyst.db` 的两个缓存表。公司 Logo 需要有公司 ID、公司名和当前图片来源。旧 company_logos 表只有公司名，必须同时匹配公司名和完整来源摘要。头像通过 recruiter_avatars.recruiter_key 精确匹配平台招聘者 ID。有头像来源时也核对摘要。缺失、冲突、超出 512 KiB 或格式不支持时对应字段为 null。缓存未命中时不下载图片。独立库不迁移桌面沟通记录或投递历史。
+
 运行 `npm run test:mcp` 使用本地合成页面、临时库和模拟聊天窗口。测试不连接真实平台。当前实现依据仓库扩展中的页面结构和字段，真实登录、页面兼容性、覆盖率及限流行为仍需实机验证。三个演练页面继续使用[合成服务](mcp-sandbox.md)。

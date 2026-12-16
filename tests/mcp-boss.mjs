@@ -49,6 +49,11 @@ async function fixture(mode) {
            (mode==="mismatch"?"异名":j.jobName)+'</span></a>'+
            '<button class="btn-startchat" onclick="fetch(\\'/chat\\')">立即沟通</button></div></div>').join("");
          pane.innerHTML=html+(mode==="missing"?'<div class="job-card-box">缺失编号</div>':"");
+         if(mode==="conflict"){
+           const card=pane.querySelector(".job-card-wrapper");
+           card.dataset.encryptBossId="someone-else";
+           card.dataset.encryptBrandId="another-brand";
+         }
          pane.scrollTop=0;
        }
        pane.onscroll=()=>{if(!loaded&&pane.scrollTop+pane.clientHeight>=pane.scrollHeight&&mode!=="stall"){loaded=true;void load(2)}};
@@ -67,6 +72,9 @@ async function fixture(mode) {
           hasMore: !last,
           jobList: ids.map((id) => ({
             encryptJobId: id,
+            encryptBrandId: "brand-01",
+            bossInfo: { encryptBossId: "boss-02" },
+            brandLogo: "//img.bosszhipin.com/logo.png?k=SECRET",
             jobName: "开发" + id,
             cityName: "杭州",
             brandName: "测试团队",
@@ -110,6 +118,9 @@ test("CDP matches rendered IDs, scrolls a nested virtual list and strips private
     ],
   );
   const [a, b] = batches[0].jobs;
+  assert.equal(a.companyId, "brand-01");
+  assert.equal(a.recruiterId, "boss-02");
+  assert.match(a.logoKey, /^[a-f0-9]{64}$/);
   assert.equal(a.min, 30);
   assert.equal(a.days, 2);
   assert.equal(a.jd, "负责 Go 平台");
@@ -171,6 +182,10 @@ test("stdio exposes only read-only BOSS tools, with explicit asynchronous collec
   assert.equal((await call("get_collection_status")).status, "idle");
   assert.equal((await call("search_jobs")).total, 0);
   assert.ok((await client.callTool({ name: "collect_boss", arguments: { url: site } })).isError);
+  assert.ok(
+    (await client.callTool({ name: "get_jobs", arguments: { ids: ["abc-1", "abc-2"], includeImages: true } }))
+      .isError,
+  );
   const { id, status } = await call("collect_boss");
   assert.equal(status, "queued");
   let task;
@@ -230,4 +245,83 @@ test("a second client can cancel a scan and restart preserves committed windows"
   assert.equal(recovered.status().reason, "interrupted");
   assert.equal(recovered.status().unique, 1);
   await recovered.close();
+});
+
+test("cache reuse is lazy, exact, independent of desktop history and safe on conflicting identities", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "applyst-image-test-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const cachePath = join(dir, "desktop-copy.db");
+  const path = join(dir, "jobs.db");
+  const data = await run(t, "normal");
+  const job = data.batches[0].jobs[0];
+  const jobs = [
+    job,
+    { ...job, id: "other", companyId: "brand-other", logoKey: "different", recruiterId: "other" },
+    { ...job, id: "anonymous", companyId: undefined, recruiterId: undefined },
+    { ...job, id: "changed", avatarKey: "conflicting", logoKey: undefined },
+  ];
+  const chrome = { page: async () => null, close: async () => {} };
+  const store = bossStore(path, chrome, {
+    cachePath,
+    cooldown: 0,
+    scan: async (_, { commit }) => {
+      commit({ intent: "推荐", jobs, observed: jobs.length, missing: 0 });
+      return "end";
+    },
+  });
+  store.start({});
+  await store.finished();
+  await store.close();
+  const reopened = bossStore(path, chrome, { cachePath });
+  t.after(() => reopened.close());
+  const criteria = {
+    cities: "",
+    titles: "",
+    company: "",
+    blacklist: "",
+    keywords: "",
+    exclude: "",
+    minSalary: 0,
+    maxDays: 0,
+    prefer: "",
+  };
+  const get = (id, images = true) => reopened.query(criteria, null, [id], images).items[0];
+  const miss = { logo: null, avatar: null };
+  assert.deepEqual(get(job.id).images, miss);
+  const cache = new DatabaseSync(cachePath);
+  cache.exec(
+    "CREATE TABLE company_logos(company TEXT UNIQUE,source TEXT,image BLOB); CREATE TABLE recruiter_avatars(recruiter_key TEXT UNIQUE,source TEXT,image BLOB)",
+  );
+  const png = Buffer.from("89504e470d0a1a0a0000", "hex");
+  const jpg = Buffer.from("ffd8ff01", "hex");
+  cache
+    .prepare("INSERT INTO company_logos VALUES(?,?,?)")
+    .run(job.company, "https://img.bosszhipin.com/logo.png?k=SECRET", png);
+  cache
+    .prepare("INSERT INTO recruiter_avatars VALUES(?,?,?)")
+    .run("boss-02", "https://img.bosszhipin.com/avatar.jpg", jpg);
+  cache
+    .prepare("INSERT INTO recruiter_avatars VALUES(?,?,?)")
+    .run("thread:other", "https://img.bosszhipin.com/avatar.jpg", jpg);
+  const plain = get(job.id, false);
+  assert.equal(plain.companyId, "brand-01");
+  assert.equal(plain.recruiterId, "boss-02");
+  assert.doesNotMatch(JSON.stringify(plain), /images|logoKey|avatarKey|SECRET/);
+  assert.deepEqual(get(job.id).images, {
+    logo: "data:image/png;base64," + png.toString("base64"),
+    avatar: "data:image/jpeg;base64," + jpg.toString("base64"),
+  });
+  for (const id of ["other", "anonymous", "changed"]) assert.deepEqual(get(id).images, miss);
+  cache.exec("UPDATE company_logos SET image=zeroblob(524289); UPDATE recruiter_avatars SET image=x'010203'");
+  assert.deepEqual(get(job.id).images, miss);
+  cache.close();
+});
+
+test("conflicting card identifiers cannot authorize a cached logo or portrait", async (t) => {
+  const { batches } = await run(t, "conflict");
+  const first = batches[0].jobs[0];
+  assert.equal(first.companyId, undefined);
+  assert.equal(first.recruiterId, undefined);
+  assert.equal(first.logoKey, undefined);
+  assert.equal(first.avatarKey, undefined);
 });

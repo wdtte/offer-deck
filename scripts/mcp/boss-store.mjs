@@ -1,9 +1,10 @@
+import { cachedImages } from "./boss-images.mjs";
 import { DatabaseSync } from "node:sqlite";
 import { randomUUID } from "node:crypto";
 import { evaluate, search } from "./screen.mjs";
 import { scanRecommendations } from "./boss-cdp.mjs";
 
-export function bossStore(path, chrome, { scan = scanRecommendations, cooldown = 15000 } = {}) {
+export function bossStore(path, chrome, { scan = scanRecommendations, cooldown = 15000, cachePath } = {}) {
   const db = new DatabaseSync(path);
   db.exec(`PRAGMA busy_timeout=3000;
  PRAGMA journal_mode=WAL;
@@ -182,7 +183,7 @@ export function bossStore(path, chrome, { scan = scanRecommendations, cooldown =
     if (t.pid === process.pid) controller?.abort();
     return status(id);
   }
-  function query(rules, filters, ids) {
+  function query(rules, filters, ids, includeImages = false) {
     const rows = (
       ids
         ? db
@@ -195,7 +196,8 @@ export function bossStore(path, chrome, { scan = scanRecommendations, cooldown =
       .map((r) => JSON.parse(r.record))
       .map((j) => {
         const row = evaluate(j, rules);
-        const { eligible, ...result } = row;
+        const { eligible, logoKey, avatarKey, ...result } = row;
+        if (includeImages && ids) result.images = cachedImages(cachePath, j);
         return { ...result, shortlist: eligible, reasons: row.reasons.filter((r) => r.label !== "投递资格") };
       })
       .sort((a, b) => b.preference.length - a.preference.length);

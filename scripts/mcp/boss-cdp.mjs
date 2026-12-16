@@ -1,3 +1,4 @@
+import { imageKey } from "./boss-images.mjs";
 import { chromium } from "playwright-core";
 import { setTimeout as delay } from "node:timers/promises";
 
@@ -6,6 +7,16 @@ const origin = "https://www.zhipin.com";
 const key = /^[\w-]{1,128}$/;
 const clean = (s, max = 150) => (typeof s === "string" ? s.trim().slice(0, max) : "");
 const yes = (x) => [true, 1, "1"].includes(x);
+
+// Distinguish absent evidence from conflicting IDs across card and response.
+function stableId(...values) {
+  const ids = new Set(values.filter((v) => v !== undefined && v !== null && v !== ""));
+  if (!ids.size) return;
+  const [id] = ids;
+  return ids.size === 1 && typeof id === "string" && key.test(id) && !["0", "null", "undefined"].includes(id)
+    ? id
+    : false;
+}
 
 // Only project fields needed for the library. Never persist raw responses or signed links.
 function project(x) {
@@ -23,6 +34,24 @@ function project(x) {
   return {
     id,
     title: clean(j.jobName),
+    companyId: stableId(
+      x.encryptBrandId,
+      j.encryptBrandId,
+      x.brandInfo?.encryptBrandId,
+      x.brandComInfo?.encryptBrandId,
+      x.encryptCompanyId,
+      j.encryptCompanyId,
+    ),
+    recruiterId: stableId(x.encryptBossId, j.encryptBossId, boss.encryptBossId),
+    logoKey: imageKey(
+      x.brandLogo ||
+        x.brandComInfo?.brandLogo ||
+        j.brandLogo ||
+        x.brandInfo?.brandLogo ||
+        x.brandLogoUrl ||
+        x.companyLogo,
+    ),
+    avatarKey: imageKey(x.bossAvatar || x.bossAvatarUrl || boss.avatar || boss.bossAvatar),
     company: clean(x.brandName || x.brandComInfo?.brandName || j.brandName || x.brandInfo?.brandName),
     city: clean(j.cityName),
     salary: clean(j.salaryDesc || j.salaryName || j.salary),
@@ -38,6 +67,13 @@ function project(x) {
 function normalize(card, network) {
   const { id, title } = card;
   const field = (k) => network?.[k] || clean(card[k]);
+  const sameCompany = !network?.company || !card.company || card.company === network.company;
+  const companyId = (sameCompany && stableId(network?.companyId, card.companyId, card.brandId)) || undefined;
+  const recruiterId = (sameCompany && stableId(network?.recruiterId, card.recruiterId)) || undefined;
+  const logo = imageKey(card.logo),
+    avatar = imageKey(card.avatar);
+  const logoConflict = network?.logoKey && logo && logo !== network.logoKey;
+  const avatarConflict = network?.avatarKey && avatar && avatar !== network.avatarKey;
   const salary = field("salary");
   const match = salary
     .replace(/\s/g, "")
@@ -55,6 +91,10 @@ function normalize(card, network) {
     id,
     title,
     company: field("company"),
+    companyId,
+    recruiterId,
+    logoKey: companyId && !logoConflict ? network?.logoKey || logo : undefined,
+    avatarKey: recruiterId ? (avatarConflict ? false : network?.avatarKey || avatar) : undefined,
     city: field("city").split(/[·•]/)[0],
     salary,
     min,
@@ -118,12 +158,25 @@ function inspect({ expected, advance }) {
   const intent = labels.size === 1 ? [...labels][0] : null;
   const cards = elements.map((el) => {
     const text = (q) => el.querySelector(q)?.textContent.trim().slice(0, 150) || "";
+    const companyLink = el.querySelector("a[href*='/gongsi/']");
+    const companyId =
+      companyLink?.origin === expected
+        ? companyLink.pathname.match(/^\/gongsi\/([\w-]{1,128})\.html$/)?.[1]
+        : undefined;
     const link = el.matches("a[href*='job_detail']") ? el : el.querySelector("a[href*='job_detail']");
     const id =
       link?.origin === expected ? link.pathname.match(/^\/job_detail\/([\w-]{1,128})\.html$/)?.[1] : null;
     return {
       id,
       title: text(".job-name,.job-title"),
+      companyId,
+      brandId: el.dataset.encryptBrandId,
+      recruiterId:
+        el.dataset.encryptBossId || el.querySelector("[data-encrypt-boss-id]")?.dataset.encryptBossId,
+      logo: el
+        .querySelector(".company-logo img,.company-info img,img.company-logo,.brand-logo img")
+        ?.getAttribute("src"),
+      avatar: el.querySelector(".boss-avatar img,.boss-info img,img.boss-avatar")?.getAttribute("src"),
       company: text(".company-name,.brand-name,.company-info h3"),
       city: text(".job-area,.job-city"),
       salary: text(".job-salary,.salary,.salary-text"),
