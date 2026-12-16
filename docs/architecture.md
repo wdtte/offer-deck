@@ -6,6 +6,10 @@
 
 沿用回环 HTTP 让扩展主动拉取任务，安装时只需配对，无需部署云端队列或注册 Native Messaging 主机。代价是固定端口需要单实例，配对码持有者可领取任务。协议变更要考虑 App 和扩展分别升级的时间差。
 
+## 独立的 MCP 合成演练
+
+[候选与投递演练](mcp-sandbox.md)使用独立 Node.js stdio 服务和 MCP Apps 资源，协议、失败行为和运行方式见该文档。用户或 Agent 主动触发异步采集，任务进度单独持久化。全部岗位按 ID 合并，供规则与 Agent 查询。候选会话允许多版提案和舍弃重做，执行任务绑定授权版本。三个页面分别使用 jobs、candidates、log 资源。用户核对选中的岗位、招呼与附件后直接授权本批模拟任务。模拟投递、阶段回执与日志只写生成目录内的演练库。现有 Tauri、扩展、回环协议和正式数据库不参与，不需要同步升级。
+
 ## 扩展招呼文案
 
 桌面配置组件挂载和保存时通过 Tauri set_greeting_prompt 同步 localStorage.planTemplate，空白使用内置预设，仅缓存在进程内。以下两个回环 POST 都校验 X-Token。面板打开调用 /greeting_prompt，提交 `{}` 返回 `{"prompt":"…","requiresJob":true}`。点击生成才调用 /greeting，提交 `{"prompt":"…","job":{"title":"…","company":"…","description":"…"}}`（去空白后 1 至 2000 字），返回 `{"text":"…"}`。面板编辑不回写。未配对或旧 App 返回 403，模板未就绪、并发生成、配置缺失、模型异常返回 400 和 `{"error":"…"}`，不自动重试。新扩展缺少 requiresJob 时提示升级 App，旧扩展缺少岗位时返回 400 提示升级。其他协议保持兼容。

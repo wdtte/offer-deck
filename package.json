@@ -4,7 +4,11 @@
   "scripts": {
     "build": "tailwindcss -i frontend/assistant.css -o ui/assistant.css --minify && esbuild frontend/inbox.tsx --bundle --minify --target=safari16 --outfile=ui/inbox.js",
     "preview": "npm run build && node scripts/preview.mjs",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "mcp:build": "tailwindcss -i frontend/assistant.css -o gen/mcp/style.css --minify && node scripts/mcp/build.mjs",
+    "mcp:preview": "npm run mcp:build && node scripts/mcp/preview.mjs",
+    "mcp": "node scripts/mcp/server.mjs",
+    "test:mcp": "npm run mcp:build && node --test tests/mcp-workflow.mjs"
   },
   "dependencies": {
     "@ai-sdk/openai-compatible": "^2.0.96",
@@ -38,8 +42,12 @@
     "zod": "^4.6.7"
   },
   "devDependencies": {
+    "@modelcontextprotocol/client": "2.5.0",
+    "@modelcontextprotocol/ext-apps": "2.0.4",
+    "@modelcontextprotocol/server": "2.5.0",
     "@types/react": "^19.3.3",
     "@types/react-dom": "^19.3.0",
+    "playwright-core": "1.66.0",
     "tailwindcss": "^4.3.5",
     "typescript": "^5.9.3"
   }
